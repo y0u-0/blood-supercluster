@@ -60,8 +60,8 @@ The native version needs Node 26 on Linux or an Apple silicon Mac, and you build
   in supercluster.
 - **`reduce`.** An index with this option loads at supercluster's own speed.
 - **`minPoints` above 2.** Loading is less than twice as fast.
-- **Early release.** Blood is pre-alpha, and Node's FFI is experimental. The tests pass on macOS, and the package works in
-  the engines of Chrome and Safari. Linux, Windows, and Firefox are untested.
+- **Early release.** Blood is pre-alpha, and Node's FFI is experimental. The tests pass on macOS and Linux, and the
+  package works in the engines of Chrome and Safari. Windows and Firefox are untested.
 
 MIT licensed. Supercluster and [kdbush](https://github.com/mourner/kdbush) are under the ISC license. See the
 [third-party notices](THIRD-PARTY-NOTICES.md). This project is not affiliated with Mapbox or Blood.

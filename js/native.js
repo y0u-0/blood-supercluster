@@ -26,6 +26,12 @@ const { functions } = dlopen(library, {
   blood_cdylib_last_trap: { arguments: [], return: "u32" },
 });
 
+// Node unloads the library when it exits, which crashes Blood's idle threads because they still run code in it.
+// Opening it once more, outside of what Node keeps track of, means it stays loaded.
+const RTLD_NOW = 2;
+const system = dlopen(null, { dlopen: { arguments: ["string", "i32"], return: "pointer" } });
+system.functions.dlopen(library, RTLD_NOW);
+
 /** All cores, in native code. */
 export class NativeKernel {
   /** Two blocks per core, so that one slow core does not hold up a whole pass. */
