@@ -1,0 +1,676 @@
+/// Reads the points of a GeoJSON file straight from its bytes.
+///
+/// It understands what nearly every file of points looks like: a FeatureCollection, or an array, of
+/// Point features. Properties and ids are only located, so that JavaScript can parse those of the
+/// few points a query returns. Anything else, from a MultiPoint to a syntax error, sets `ODD`, and
+/// `JSON.parse` gets the whole file instead.
+///
+/// Blocks are read at the same time. Each one but the first has to guess where a feature starts,
+/// since a `{` could also sit inside a string or a property. The guess is checked afterwards: the
+/// block before it must end exactly there. If not, the block is read again from the right place.
+///
+/// Features in a file tend to be laid out alike. So after reading one the careful way, the next is
+/// compared with it, and as long as only the values differ, only those are read.
+namespace supercluster;
+
+@repr(C) @derive(Copy)
+pub struct Found {
+    lng: f64
+    lat: f64
+    /// Where the properties and the id are in the text. Both ends are 0 if there are none.
+    properties_from: u32
+    properties_to: u32
+    id_from: u32
+    id_to: u32
+}
+
+/// What reading one block came to. Padded so that no two threads share a cache line.
+@repr(C) @derive(Copy)
+pub struct Reading {
+    /// Where the block's first feature starts, or `NOWHERE`.
+    first: u32
+    /// Where the next block's first feature has to start, or `NOWHERE` after the last one.
+    next: u32
+    count: u32
+    status: u32
+    /// Features with a number that only JavaScript can be trusted with, listed in `slow` with
+    /// where their coordinates start.
+    slow: u32
+    has_ids: u32
+    /// Where the list of features ends, if this block reached it.
+    end: u32
+    padding: [u32; 25]
+}
+
+const NOWHERE: u32 = 4294967295
+const ODD: u32 = 1
+
+/// The fewest bytes a point feature takes: `{"geometry":{"type":"Point","coordinates":[0,0]}},`.
+/// `js/text.js` sizes each block's part of `found` with it.
+const SMALLEST: u64 = 50
+
+/// Reads the features that start in one block. `first` in the block's reading says where to start,
+/// or `NOWHERE` to guess.
+@inline(never) @overflow(wrap)
+fn read_features(mut shared: Job, block: u64) {
+    let job = shared
+    let text = job.text
+    let size = job.set.block_size.to_u64()
+    let stop = least((block + 1) * size, text.len())
+    let at = job.readings[block].first.to_u64()
+    if at == NOWHERE.to_u64() { at = guess_start(text, block * size, stop) }
+    let base = block * (size / SMALLEST + 1)
+    let reading = Reading { first: NOWHERE, next: NOWHERE, count: 0, status: 0, slow: 0, has_ids: 0, end: 0, padding: [0; 25] }
+    if at >= stop {
+        job.readings[block] = reading
+        return
+    }
+    reading.first = at.to_u32()
+    let layout = NO_LAYOUT
+    loop {
+        let feature = read_alike(text, at, layout)
+        if feature.end == 0 {
+            feature = read_feature(text, at)
+            layout = layout_of(at, feature)
+        }
+        if feature.end == 0 {
+            reading.status = ODD
+            break
+        }
+        let n = base + reading.count.to_u64()
+        job.found[n] = feature.found
+        reading.count += 1
+        if feature.found.id_to != 0 { reading.has_ids = 1 }
+        if feature.slow_at != 0 {
+            job.slow[2 * (base + reading.slow.to_u64())] = reading.count - 1
+            job.slow[2 * (base + reading.slow.to_u64()) + 1] = feature.slow_at
+            reading.slow += 1
+        }
+        at = skip_space(text, feature.end)
+        if is_byte(text, at, ']') {
+            reading.end = at.to_u32() + 1
+            break
+        }
+        if !is_byte(text, at, ',') {
+            reading.status = ODD
+            break
+        }
+        at = skip_space(text, at + 1)
+        if at >= stop {
+            reading.next = at.to_u32()
+            break
+        }
+    }
+    job.readings[block] = reading
+}
+
+/// The first place in a block where a whole feature that calls itself one can be read, right after
+/// another object.
+@overflow(wrap)
+fn guess_start(text: [u8], from: u64, stop: u64) -> u64 {
+    let at = from
+    while at < stop {
+        at = std.bytes.find_byte(text, at, stop, '{')
+        if at >= stop { break }
+        if follows_object(text, at) {
+            let feature = read_feature(text, at)
+            if feature.end != 0 && feature.is_named { return at }
+        }
+        at += 1
+    }
+    stop
+}
+
+@overflow(wrap)
+fn follows_object(text: [u8], at: u64) -> bool {
+    let i = at
+    let comma = false
+    while i > 0 {
+        i -= 1
+        let c = text[i]
+        if is_space(c) { continue }
+        if comma { return c == '}' }
+        if c != ',' { return false }
+        comma = true
+    }
+    false
+}
+
+/// `end` is 0 if this is not a plain point feature.
+@derive(Copy)
+struct Feature { found: Found, end: u64, slow_at: u32, is_named: bool, position: Place }
+
+const NOT_A_POINT: Feature = Feature {
+    found: Found { lng: 0.0, lat: 0.0, properties_from: 0, properties_to: 0, id_from: 0, id_to: 0 },
+    end: 0,
+    slow_at: 0,
+    is_named: false,
+    position: NO_POSITION,
+}
+
+const PROPERTIES: u32 = 0
+const ID: u32 = 1
+const LNG: u32 = 2
+const LAT: u32 = 3
+const NOTHING: u32 = 4
+
+/// Text that stays the same from one feature to the next, and which value follows it.
+@derive(Copy)
+struct Stretch { from: u64, length: u64, then: u32 }
+
+/// Where a feature's values are: up to five stretches of text around up to four values.
+@derive(Copy)
+struct Layout { stretches: [Stretch; 5], count: u64 }
+
+const NO_LAYOUT: Layout = Layout { stretches: [Stretch { from: 0, length: 0, then: NOTHING }; 5], count: 0 }
+
+/// The layout of a feature that was just read. One with an altitude has none.
+@inline(never) @overflow(wrap)
+fn layout_of(start: u64, feature: Feature) -> Layout {
+    let layout = NO_LAYOUT
+    let p = feature.position
+    if feature.end == 0 || p.has_more { return layout }
+    let from: [u64; 4] = [feature.found.properties_from.to_u64(), feature.found.id_from.to_u64(), p.lng_from, p.lat_from]
+    let to: [u64; 4] = [feature.found.properties_to.to_u64(), feature.found.id_to.to_u64(), p.lng_to, p.lat_to]
+    let at = start
+    loop {
+        // The next value from here on, if any. A value that is missing ends at 0.
+        let next = feature.end
+        let which = NOTHING
+        for value in 0..4u64 {
+            if to[value] != 0 && from[value] >= at && from[value] < next {
+                next = from[value]
+                which = value.to_u32()
+            }
+        }
+        layout.stretches[layout.count] = Stretch { from: at, length: next - at, then: which }
+        layout.count += 1
+        if which == NOTHING { return layout }
+        at = to[which.to_u64()]
+    }
+}
+
+/// Reads a feature that is laid out like an earlier one. `end` is 0 if it isn't.
+@inline(always) @overflow(wrap)
+fn read_alike(text: [u8], start: u64, layout: Layout) -> Feature {
+    let feature = NOT_A_POINT
+    let at = start
+    let coordinates: u64 = 0
+    let is_slow = false
+    for n in 0..layout.count {
+        let stretch = layout.stretches[n]
+        if !is_repeated(text, stretch.from, at, stretch.length) { return NOT_A_POINT }
+        at += stretch.length
+        if stretch.then == LNG || stretch.then == LAT {
+            let number = read_number(text, at)
+            if number.end == 0 { return NOT_A_POINT }
+            is_slow = is_slow || number.is_slow
+            if stretch.then == LNG {
+                feature.found.lng = number.value
+                coordinates = at
+            } else {
+                feature.found.lat = number.value
+            }
+            at = number.end
+        } else if stretch.then != NOTHING {
+            let end = skip_value(text, at)
+            if end == 0 { return NOT_A_POINT }
+            if stretch.then == PROPERTIES {
+                feature.found.properties_from = at.to_u32()
+                feature.found.properties_to = end.to_u32()
+            } else {
+                feature.found.id_from = at.to_u32()
+                feature.found.id_to = end.to_u32()
+            }
+            at = end
+        }
+    }
+    if layout.count == 0 { return NOT_A_POINT }
+    feature.slow_at = if is_slow { coordinates.to_u32() } else { 0 }
+    feature.end = at
+    feature
+}
+
+/// Whether `length` bytes at `from` appear again at `at`.
+@inline(always) @overflow(wrap)
+fn is_repeated(text: [u8], from: u64, at: u64, length: u64) -> bool {
+    if at + length + 16 > text.len() { return false }
+    let done: u64 = 0
+    while done < length {
+        let same = (std.simd.u8x16.load_slice(text, from + done) == std.simd.u8x16.load_slice(text, at + done)).bitmask()
+        let left = length - done
+        let wanted: u32 = if left >= 16 { 0xffff } else { (1 << left.to_u32()) - 1 }
+        if same & wanted != wanted { return false }
+        done += 16
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+fn read_feature(text: [u8], start: u64) -> Feature {
+    let feature = NOT_A_POINT
+    let has_position = false
+    if !is_byte(text, start, '{') { return NOT_A_POINT }
+    let at = skip_space(text, start + 1)
+    loop {
+        let key = read_key(text, at)
+        if key.value == 0 { return NOT_A_POINT }
+        at = key.value
+        if is_key(text, key, b"geometry") {
+            let position = read_geometry(text, at)
+            if position.end == 0 { return NOT_A_POINT }
+            feature.found.lng = position.lng
+            feature.found.lat = position.lat
+            feature.slow_at = position.slow_at
+            feature.position = position
+            has_position = true
+            at = position.end
+        } else {
+            let end = skip_value(text, at)
+            if end == 0 { return NOT_A_POINT }
+            if is_key(text, key, b"properties") {
+                feature.found.properties_from = at.to_u32()
+                feature.found.properties_to = end.to_u32()
+            } else if is_key(text, key, b"id") {
+                feature.found.id_from = at.to_u32()
+                feature.found.id_to = end.to_u32()
+            } else if is_key(text, key, b"type") {
+                feature.is_named = is_same(text, at, end, b"\"Feature\"")
+            }
+            at = end
+        }
+        at = skip_space(text, at)
+        if is_byte(text, at, ',') {
+            at = skip_space(text, at + 1)
+            continue
+        }
+        if !is_byte(text, at, '}') || !has_position { return NOT_A_POINT }
+        feature.end = at + 1
+        return feature
+    }
+}
+
+@derive(Copy)
+struct Place { lng: f64, lat: f64, end: u64, slow_at: u32, lng_from: u64, lng_to: u64, lat_from: u64, lat_to: u64, has_more: bool }
+
+const NO_POSITION: Place = Place { lng: 0.0, lat: 0.0, end: 0, slow_at: 0, lng_from: 0, lng_to: 0, lat_from: 0, lat_to: 0, has_more: false }
+
+@inline(always) @overflow(wrap)
+fn read_geometry(text: [u8], start: u64) -> Place {
+    let position = NO_POSITION
+    let is_point = false
+    if !is_byte(text, start, '{') { return NO_POSITION }
+    let at = skip_space(text, start + 1)
+    loop {
+        let key = read_key(text, at)
+        if key.value == 0 { return NO_POSITION }
+        at = key.value
+        if is_key(text, key, b"coordinates") {
+            let read = read_coordinates(text, at)
+            if read.end == 0 { return NO_POSITION }
+            position = read
+            at = read.end
+        } else {
+            let end = skip_value(text, at)
+            if end == 0 { return NO_POSITION }
+            if is_key(text, key, b"type") { is_point = is_same(text, at, end, b"\"Point\"") }
+            at = end
+        }
+        at = skip_space(text, at)
+        if is_byte(text, at, ',') {
+            at = skip_space(text, at + 1)
+            continue
+        }
+        if !is_byte(text, at, '}') || !is_point || position.end == 0 { return NO_POSITION }
+        position.end = at + 1
+        return position
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn read_coordinates(text: [u8], start: u64) -> Place {
+    if !is_byte(text, start, '[') { return NO_POSITION }
+    let lng_from = skip_space(text, start + 1)
+    let lng = read_number(text, lng_from)
+    if lng.end == 0 { return NO_POSITION }
+    let comma = skip_space(text, lng.end)
+    if !is_byte(text, comma, ',') { return NO_POSITION }
+    let lat_from = skip_space(text, comma + 1)
+    let lat = read_number(text, lat_from)
+    if lat.end == 0 { return NO_POSITION }
+    let at = skip_space(text, lat.end)
+    let has_more = is_byte(text, at, ',')
+    // An altitude, or whatever else comes after the first two.
+    while is_byte(text, at, ',') {
+        let more = read_number(text, skip_space(text, at + 1))
+        if more.end == 0 { return NO_POSITION }
+        at = skip_space(text, more.end)
+    }
+    if !is_byte(text, at, ']') { return NO_POSITION }
+    Place {
+        lng: lng.value,
+        lat: lat.value,
+        end: at + 1,
+        slow_at: if lng.is_slow || lat.is_slow { lng_from.to_u32() } else { 0 },
+        lng_from,
+        lng_to: lng.end,
+        lat_from,
+        lat_to: lat.end,
+        has_more,
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn is_byte(text: [u8], at: u64, c: u8) -> bool { at < text.len() && text[at] == c }
+
+@inline(always)
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+@inline(always) @overflow(wrap)
+fn skip_space(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_space(text[at]) { at += 1 }
+    at
+}
+
+/// A member's name, without quotes, and where its value starts, or 0 if there is no plain name.
+@derive(Copy)
+struct Key { from: u64, to: u64, value: u64 }
+
+@inline(always) @overflow(wrap)
+fn read_key(text: [u8], start: u64) -> Key {
+    let nothing = Key { from: 0, to: 0, value: 0 }
+    if !is_byte(text, start, '"') { return nothing }
+    let at = find_quote_or_escape(text, start + 1)
+    // `"typ\u0065"` is the same name as `"type"`, which is for JavaScript to work out.
+    if !is_byte(text, at, '"') { return nothing }
+    let colon = skip_space(text, at + 1)
+    if !is_byte(text, colon, ':') { return nothing }
+    Key { from: start + 1, to: at, value: skip_space(text, colon + 1) }
+}
+
+@inline(always)
+fn is_key(text: [u8], key: Key, name: [u8]) -> bool { is_same(text, key.from, key.to, name) }
+
+@inline(always) @overflow(wrap)
+fn is_same(text: [u8], from: u64, to: u64, other: [u8]) -> bool {
+    if to - from != other.len() || to > text.len() { return false }
+    for i in 0..other.len() { if text[from + i] != other[i] { return false } }
+    true
+}
+
+/// Where the value that starts at `at` ends, or 0 if it can't be one. Only looks at what it needs
+/// to find the end: `JSON.parse` checks the rest when a query asks for it.
+@inline(always) @overflow(wrap)
+fn skip_value(text: [u8], at: u64) -> u64 {
+    if at >= text.len() { return 0 }
+    let c = text[at]
+    if c == '"' { return skip_string(text, at) }
+    if c == '{' || c == '[' { return skip_nested(text, at) }
+    let end = at
+    while end < text.len() && text[end] != ',' && text[end] != '}' && text[end] != ']' && !is_space(text[end]) { end += 1 }
+    if is_same(text, at, end, b"null") || is_same(text, at, end, b"true") || is_same(text, at, end, b"false") { return end }
+    if read_number(text, at).end == end { end } else { 0 }
+}
+
+@inline(always) @overflow(wrap)
+fn skip_string(text: [u8], start: u64) -> u64 {
+    let at = find_quote_or_escape(text, start + 1)
+    while at < text.len() && text[at] != '"' { at = find_quote_or_escape(text, at + 2) }
+    if at < text.len() { at + 1 } else { 0 }
+}
+
+/// The next `"` or `\`, or the end of the text.
+@inline(always) @overflow(wrap)
+fn find_quote_or_escape(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 16 <= text.len() {
+        let bytes = std.simd.u8x16.load_slice(text, at)
+        let special = ((bytes == std.simd.u8x16.splat('"')) | (bytes == std.simd.u8x16.splat('\\'))).bitmask()
+        if special != 0 { return at + special.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < text.len() && text[at] != '"' && text[at] != '\\' { at += 1 }
+    least(at, text.len())
+}
+
+@inline(always) @overflow(wrap)
+fn skip_nested(text: [u8], start: u64) -> u64 {
+    let depth: u64 = 0
+    let at = start
+    while at + 16 <= text.len() {
+        let bytes = std.simd.u8x16.load_slice(text, at)
+        // Brackets differ from braces in this one bit.
+        let folded = bytes | std.simd.u8x16.splat(0x20)
+        let opens = (folded == std.simd.u8x16.splat('{')).bitmask()
+        let closes = (folded == std.simd.u8x16.splat('}')).bitmask()
+        let special = opens | closes | (bytes == std.simd.u8x16.splat('"')).bitmask()
+        let next = at + 16
+        while special != 0 {
+            let bit = special & (0 - special)
+            special = special ^ bit
+            if opens & bit != 0 {
+                depth += 1
+            } else if closes & bit != 0 {
+                depth -= 1
+                if depth == 0 { return at + bit.trailing_zeros().to_u64() + 1 }
+            } else {
+                next = skip_string(text, at + bit.trailing_zeros().to_u64())
+                if next == 0 { return 0 }
+                break
+            }
+        }
+        at = next
+    }
+    while at < text.len() {
+        let c = text[at]
+        if c == '"' {
+            at = skip_string(text, at)
+            if at == 0 { return 0 }
+            continue
+        }
+        if c == '{' || c == '[' { depth += 1 }
+        if c == '}' || c == ']' {
+            depth -= 1
+            if depth == 0 { return at + 1 }
+        }
+        at += 1
+    }
+    0
+}
+
+/// `end` is 0 if there is no number. A slow one is valid, but its value is left to JavaScript.
+@derive(Copy)
+struct Number { value: f64, end: u64, is_slow: bool }
+
+const NO_NUMBER: Number = Number { value: 0.0, end: 0, is_slow: false }
+
+@inline(always) @overflow(wrap)
+fn is_digit(text: [u8], at: u64) -> bool { at < text.len() && text[at] - '0' <= 9 }
+
+@inline(always) @overflow(wrap)
+fn read_number(text: [u8], start: u64) -> Number {
+    let negative = is_byte(text, start, '-')
+    let whole = start + (if negative { 1 } else { 0 })
+    if !is_digit(text, whole) { return NO_NUMBER }
+    let (digits, at) = read_digits(text, whole, 0)
+    let length = at - whole
+    // JSON has no leading zeros.
+    if length > 1 && text[whole] == '0' { return NO_NUMBER }
+    let places: u64 = 0
+    if is_byte(text, at, '.') {
+        let (all, end) = read_digits(text, at + 1, digits)
+        places = end - at - 1
+        if places == 0 { return NO_NUMBER }
+        digits = all
+        at = end
+    }
+    // 19 digits always fit in 64 bits.
+    let is_slow = length + places > 19
+    if is_byte(text, at, 'e') || is_byte(text, at, 'E') {
+        at += 1
+        if is_byte(text, at, '-') || is_byte(text, at, '+') { at += 1 }
+        if !is_digit(text, at) { return NO_NUMBER }
+        while is_digit(text, at) { at += 1 }
+        is_slow = true
+    }
+    if is_slow { return Number { value: 0.0, end: at, is_slow } }
+    let value = divide_by_power_of_ten(digits, places)
+    let sign: u64 = if negative { 0x8000000000000000 } else { 0 }
+    Number { value: std.f64.from_bits(value.to_bits() | sign), end: at, is_slow }
+}
+
+const TENS: [u64; 8] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000]
+
+/// Appends the digits at `from` to `digits`, eight at a time. Returns that and where they end.
+@inline(always) @overflow(wrap)
+fn read_digits(text: [u8], from: u64, digits: u64) -> (u64, u64) {
+    let all = digits
+    let at = from
+    while at + 8 <= text.len() {
+        let eight = std.bytes.load_u64_le(text, at)
+        // Zero in every byte up to the first that is not a digit.
+        let others = ((eight & 0xf0f0f0f0f0f0f0f0) ^ 0x3030303030303030)
+            | (((eight + 0x0606060606060606) & 0xf0f0f0f0f0f0f0f0) ^ 0x3030303030303030)
+        let values = eight - 0x3030303030303030
+        if others != 0 {
+            let count = others.trailing_zeros() >> 3
+            if count == 0 { return (all, at) }
+            // Moving the digits up puts zeros in front of them.
+            return (all * TENS[count & 7] + join_eight(values << (64 - 8 * count)), at + count)
+        }
+        all = all * 100000000 + join_eight(values)
+        at += 8
+    }
+    while is_digit(text, at) {
+        all = all * 10 + (text[at] - '0').to_u64()
+        at += 1
+    }
+    (all, at)
+}
+
+/// Joins eight digits: neighbours to pairs, pairs to fours, and those to one number.
+@inline(always) @overflow(wrap)
+fn join_eight(digits: u64) -> u64 {
+    let pairs = digits * 10 + (digits >> 8)
+    let low = (pairs & 0x000000ff000000ff) * 0x000f424000000064
+    let high = ((pairs >> 16) & 0x000000ff000000ff) * 0x0000271000000001
+    (low + high) >> 32
+}
+
+const POWERS_OF_FIVE: [u64; 20] = [
+    1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625, 1220703125, 6103515625, 30517578125,
+    152587890625, 762939453125, 3814697265625, 19073486328125,
+]
+
+/// `2^127 / 5^n`, with the power moved up until its top bit is set, rounded down. The first one
+/// would need 65 bits, but nothing is divided by 1.
+const RECIPROCALS: [u64; 20] = [
+    0x0, 0xcccccccccccccccc, 0xa3d70a3d70a3d70a, 0x83126e978d4fdf3b, 0xd1b71758e219652b,
+    0xa7c5ac471b478423, 0x8637bd05af6c69b5, 0xd6bf94d5e57a42bc, 0xabcc77118461cefc, 0x89705f4136b4a597,
+    0xdbe6fecebdedd5be, 0xafebff0bcb24aafe, 0x8cbccc096f5088cb, 0xe12e13424bb40e13, 0xb424dc35095cd80f,
+    0x901d7cf73ab0acd9, 0xe69594bec44de15b, 0xb877aa3236a4b449, 0x9392ee8e921d5d07, 0xec1e4a7db69561a5,
+]
+
+/// `digits / 10^places` for up to 19 places, rounded to the nearest float, ties to even.
+@inline(always) @overflow(wrap)
+fn divide_by_power_of_ten(digits: u64, places: u64) -> f64 {
+    if places == 0 || digits == 0 { return digits.to_f64() }
+    // Divide by 5^places in integers, with 63 bits after the point, and leave 2^places to the
+    // exponent.
+    let up = digits.leading_zeros()
+    let divisor_up = POWERS_OF_FIVE[places].leading_zeros()
+    let top = digits << up
+    let quotient = top.mul_hi(RECIPROCALS[places])
+    let half_up: u64 = if quotient >> 63 == 0 { 1 } else { 0 }
+    let bits = quotient << half_up
+    // Multiplying by a reciprocal can end up to two too low. That only matters just below the
+    // middle between two floats, where the last eleven bits decide which way to round.
+    let is_close = (bits + 8) & 0x7ff <= 0x400 + 16 && (bits + 8) & 0x7ff >= 0x400
+    let has_rest = false
+    if is_close {
+        let (exact, remainder) = divide_wide(top >> 1, top << 63, POWERS_OF_FIVE[places] << divisor_up)
+        half_up = if exact >> 63 == 0 { 1 } else { 0 }
+        bits = exact << half_up
+        has_rest = remainder != 0
+    }
+    let exponent = divisor_up - up - places - half_up + 1023
+    let mantissa = (bits >> 11) & 0xfffffffffffff
+    let rest = bits & 0x7ff
+    let round_up = rest > 0x400 || (rest == 0x400 && (has_rest || mantissa & 1 == 1))
+    std.f64.from_bits(((exponent << 52) | mantissa) + (if round_up { 1 } else { 0 }))
+}
+
+/// Divides a 128-bit number by a 64-bit one whose top bit is set and that is larger than `high`.
+/// This is long division with two digits of 32 bits, after Knuth.
+@inline(always) @overflow(wrap)
+fn divide_wide(high: u64, low: u64, divisor: u64) -> (u64, u64) {
+    let (first, rest) = divide_step(high, low >> 32, divisor)
+    let (second, remainder) = divide_step(rest, low & 0xffffffff, divisor)
+    ((first << 32) | second, remainder)
+}
+
+@inline(always) @overflow(wrap)
+fn divide_step(high: u64, next: u64, divisor: u64) -> (u64, u64) {
+    let upper = divisor >> 32
+    let lower = divisor & 0xffffffff
+    let guess = high / upper
+    let rest = high - guess * upper
+    // The guess is at most two too high.
+    while guess > 0xffffffff || guess * lower > ((rest << 32) | next) {
+        guess -= 1
+        rest += upper
+        if rest > 0xffffffff { break }
+    }
+    (guess, ((high << 32) | next) - guess * divisor)
+}
+
+/// Finds the list of features and leaves the start of the first one in the first block's reading.
+/// Runs once, not per block.
+@inline(never) @overflow(wrap)
+fn find_features(mut shared: Job) {
+    let job = shared
+    let text = job.text
+    job.readings[0].status = ODD
+    let at = skip_space(text, 0)
+    if is_byte(text, at, '{') {
+        at = skip_space(text, at + 1)
+        loop {
+            let key = read_key(text, at)
+            if key.value == 0 { return }
+            at = key.value
+            if is_key(text, key, b"features") { break }
+            at = skip_value(text, at)
+            if at == 0 { return }
+            at = skip_space(text, at)
+            if !is_byte(text, at, ',') { return }
+            at = skip_space(text, at + 1)
+        }
+    }
+    if !is_byte(text, at, '[') { return }
+    job.readings[0].status = 0
+    job.readings[0].first = skip_space(text, at + 1).to_u32()
+}
+
+/// Checks what follows the list of features, which ends at `end` in the first block's reading.
+/// Runs once, not per block.
+@inline(never) @overflow(wrap)
+fn check_rest(mut shared: Job) {
+    let job = shared
+    let text = job.text
+    job.readings[0].status = ODD
+    let at = skip_space(text, job.readings[0].end.to_u64())
+    if is_byte(text, skip_space(text, 0), '{') {
+        while is_byte(text, at, ',') {
+            let key = read_key(text, skip_space(text, at + 1))
+            // With two lists of features, the last one counts.
+            if key.value == 0 || is_key(text, key, b"features") { return }
+            at = skip_value(text, key.value)
+            if at == 0 { return }
+            at = skip_space(text, at)
+        }
+        if !is_byte(text, at, '}') { return }
+        at = skip_space(text, at + 1)
+    }
+    if at == text.len() { job.readings[0].status = 0 }
+}

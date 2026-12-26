@@ -1,0 +1,167 @@
+/// A grid over points and clusters: the neighbours of a position sit in a few short runs of items.
+namespace supercluster;
+
+/// The x of an item that was merged away. No live item is within a cluster radius of it.
+const GONE: i32 = -2147483648
+
+/// Spare `GONE` items after the last one, so a run can be read four at a time.
+const PADDING: u64 = 8
+
+/// Maps positions to buckets. Cells of one row are consecutive, so a row of cells is one run. When
+/// the area has more cells than there are buckets it wraps around like a torus: far-apart cells
+/// then share a bucket, which costs a few wasted comparisons, while the rows next to any item stay
+/// at a fixed distance in memory.
+@repr(C) @derive(Copy)
+pub struct Grid {
+    min_x: i64
+    min_y: i64
+    /// Cells per unit as a 32-bit fraction.
+    scale: i64
+    /// Buckets per row, or 0 to scatter the rows, for points that would pile up on a torus.
+    width: u32
+    mask: u32
+}
+
+@inline(always) @overflow(wrap)
+fn Grid.column(g: Grid, x: i64) -> u32 { (((x - g.min_x) * g.scale) >> 32).to_u32() }
+
+@inline(always) @overflow(wrap)
+fn Grid.row(g: Grid, y: i64) -> u32 { (((y - g.min_y) * g.scale) >> 32).to_u32() }
+
+/// The bucket of a row's first cell, before masking.
+@inline(always) @overflow(wrap)
+fn Grid.row_start(g: Grid, row: u32) -> u32 {
+    if g.width != 0 { return row * g.width }
+    let h = row * 0x9e3779b1
+    let mixed = (h ^ (h >> 15)) * 0x85ebca6b
+    mixed ^ (mixed >> 13)
+}
+
+@inline(always) @overflow(wrap)
+fn Grid.bucket(g: Grid, x: i32, y: i32) -> u32 {
+    (g.row_start(g.row(y.to_i64())) + g.column(x.to_i64())) & g.mask
+}
+
+@repr(C) @derive(Copy)
+pub struct Placed { bucket: u32, x: i32, y: i32, key: u32 }
+
+/// Partitions in a sort: few enough that every partition's write position stays in cache.
+const PARTITIONS: u64 = 512
+
+/// Finds each old item's bucket and counts the items per partition of neighbouring buckets.
+@inline(never) @overflow(wrap)
+fn count_partitions(mut shared: Job, block: u64) {
+    let job = shared
+    let set = job.set
+    let counts: [u32; 512] = [0; 512]
+    for i in set.old_first(block)..set.old_end(block) {
+        let x = job.old_xs[i]
+        let bucket = if x == GONE { std.u32.MAX } else { set.grid.bucket(x, job.old_ys[i]) }
+        job.pending[i] = bucket
+        if x != GONE { counts[(bucket >> set.partition_shift).to_u64()] += 1 }
+    }
+    for p in 0..PARTITIONS { job.histogram[block * PARTITIONS + p] = counts[p] }
+}
+
+/// Turns the counts into each block's write positions. The row after the last block's gets each
+/// partition's end. Runs once, not per block.
+@inline(never) @overflow(wrap)
+fn place_partitions(mut shared: Job) {
+    let job = shared
+    let blocks = job.set.old_blocks()
+    let total: u32 = 0
+    for p in 0..PARTITIONS {
+        for b in 0..blocks {
+            let size = job.histogram[b * PARTITIONS + p]
+            job.histogram[b * PARTITIONS + p] = total
+            total += size
+        }
+        job.histogram[blocks * PARTITIONS + p] = total
+    }
+    job.starts[0] = 0
+    job.starts[job.set.cells.to_u64() + 1] = total
+    for i in 0..PADDING { job.xs[total.to_u64() + i] = GONE }
+}
+
+/// Copies the old items to their partitions.
+@inline(never) @overflow(wrap)
+fn scatter(mut shared: Job, block: u64) {
+    let job = shared
+    let set = job.set
+    let places: [u32; 512] = [0; 512]
+    for p in 0..PARTITIONS { places[p] = job.histogram[block * PARTITIONS + p] }
+    for i in set.old_first(block)..set.old_end(block) {
+        let bucket = job.pending[i]
+        if bucket == std.u32.MAX { continue }
+        let p = (bucket >> set.partition_shift).to_u64()
+        let at = places[p]
+        places[p] = at + 1
+        job.records[at.to_u64()] = Placed { bucket, x: job.old_xs[i], y: job.old_ys[i], key: job.old_keys[i] }
+    }
+}
+
+/// Sorts one partition's items by bucket and fills in where its buckets start.
+@inline(never) @overflow(wrap)
+fn sort_partition(mut shared: Job, p: u64) {
+    let job = shared
+    let shift = job.set.partition_shift.to_u64()
+    let ends = job.set.old_blocks() * PARTITIONS
+    let from = if p == 0 { 0 } else { job.histogram[ends + p - 1] }
+    let to = job.histogram[ends + p]
+    // `starts[b + 1]` is where bucket `b`'s next item goes, so once all are placed it is where
+    // `b + 1` starts.
+    let first = (p << shift) + 1
+    let last = least((p + 1) << shift, job.set.cells.to_u64()) + 1
+    for b in first..last { job.starts[b] = 0 }
+    for i in from.to_u64()..to.to_u64() { job.starts[job.records[i].bucket.to_u64() + 1] += 1 }
+    let total = from
+    for b in first..last {
+        let size = job.starts[b]
+        job.starts[b] = total
+        total += size
+    }
+    for i in from.to_u64()..to.to_u64() {
+        let item = job.records[i]
+        let at = job.starts[item.bucket.to_u64() + 1]
+        job.starts[item.bucket.to_u64() + 1] = at + 1
+        job.xs[at.to_u64()] = item.x
+        job.ys[at.to_u64()] = item.y
+        job.keys[at.to_u64()] = item.key
+        job.state[at.to_u64()] = OPEN
+    }
+}
+
+/// Sorts everything in one go. Faster than partitioning on one thread once the items are already
+/// in the order of an earlier grid.
+@inline(never) @overflow(wrap)
+fn sort_once(mut shared: Job) {
+    let job = shared
+    let set = job.set
+    let cells = set.cells.to_u64()
+    let count = set.old_count.to_u64()
+    for b in 0..cells + 2 { job.starts[b] = 0 }
+    for i in 0..count {
+        let x = job.old_xs[i]
+        let bucket = if x == GONE { set.cells } else { set.grid.bucket(x, job.old_ys[i]) }
+        job.pending[i] = bucket
+        job.starts[bucket.to_u64() + 1] += 1
+    }
+    let total: u32 = 0
+    for b in 1..cells + 2 {
+        let size = job.starts[b]
+        job.starts[b] = total
+        total += size
+    }
+    let live = job.starts[cells + 1]
+    for i in 0..count {
+        let b = job.pending[i].to_u64() + 1
+        let at = job.starts[b]
+        job.starts[b] = at + 1
+        job.xs[at.to_u64()] = job.old_xs[i]
+        job.ys[at.to_u64()] = job.old_ys[i]
+        job.keys[at.to_u64()] = job.old_keys[i]
+        job.state[at.to_u64()] = OPEN
+    }
+    job.starts[cells + 1] = live
+    for i in 0..PADDING { job.xs[live.to_u64() + i] = GONE }
+}

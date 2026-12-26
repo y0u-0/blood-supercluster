@@ -1,0 +1,52 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS minutes cost ten times as much in a private repository.
+        os: ${{ fromJSON(github.event.repository.private && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: 0.0.24
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 26 }
+      - name: Install clang and wasm-ld
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+            echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+            echo "BLOOD_WASM_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+            echo "BLOOD_WASM_LD=/usr/bin/wasm-ld-18" >> "$GITHUB_ENV"
+          else
+            brew install llvm lld
+            echo "BLOOD_WASM_CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
+            echo "BLOOD_WASM_LD=$(brew --prefix lld)/bin/wasm-ld" >> "$GITHUB_ENV"
+          fi
+      - name: Install Blood
+        run: |
+          curl -fsSLo install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:native
+      - name: Use the packed package from an empty project
+        run: |
+          npm pack
+          mkdir consumer && cd consumer && npm init -y && npm install ../blood-supercluster-*.tgz
+          node --input-type=module -e '
+            import Supercluster from "blood-supercluster";
+            const index = new Supercluster().loadArrays([1, 1.001], [2, 2]);
+            if (index.getClusters([-180, -85, 180, 85], 3).length !== 1) process.exit(1);
+          '

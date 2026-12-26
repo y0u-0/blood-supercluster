@@ -1,0 +1,50 @@
+{
+  "name": "blood-supercluster",
+  "version": "0.1.0",
+  "description": "Supercluster rewritten in Blood: the same map clusters, with much faster loading.",
+  "keywords": [
+    "supercluster",
+    "clustering",
+    "geojson",
+    "maps",
+    "wasm",
+    "blood"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/y0u-0/blood-supercluster.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./js/index.d.ts",
+      "default": "./js/index.js"
+    },
+    "./native": {
+      "types": "./js/native.d.ts",
+      "default": "./js/native.js"
+    }
+  },
+  "files": [
+    "js",
+    "build/wasm.js",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "scripts": {
+    "build": "sh build.sh",
+    "test": "node --test test/*.test.js",
+    "test:native": "NATIVE=1 node --experimental-ffi --test test/*.test.js",
+    "bench": "node --expose-gc --experimental-ffi bench/bench.js",
+    "prepack": "node scripts/check-package.js"
+  },
+  "dependencies": {
+    "kdbush": "4.1.0",
+    "supercluster": "9.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

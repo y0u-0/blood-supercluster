@@ -1,0 +1,194 @@
+/// The KD-tree of kdbush 4.1. The order of equal and nearby items is part of supercluster's
+/// results, so this has to end in the very same order: same pivots, same swaps, just faster.
+namespace supercluster;
+
+@repr(C) @derive(Copy)
+pub struct Position { x: i32, y: i32 }
+
+/// Items a scan looks at before it swaps anything.
+const SCAN: i64 = 64
+
+/// A pivot this close to a whole number is reported in `doubts`. `Math.log` and `Math.exp` can
+/// differ from ours in the last bit, which moves a pivot by at most a hundredth of this.
+const DOUBT: f64 = 0.00000001
+
+/// The items below one node of the tree, and the axis it splits.
+@derive(Copy)
+struct Node { left: i64, right: i64, along_y: bool }
+
+@inline(always) @overflow(wrap)
+fn Node.middle(n: Node) -> i64 { (n.left + n.right) >> 1 }
+
+@inline(always) @overflow(wrap)
+fn Node.before(n: Node) -> Node { Node { left: n.left, right: n.middle() - 1, along_y: !n.along_y } }
+
+@inline(always) @overflow(wrap)
+fn Node.after(n: Node) -> Node { Node { left: n.middle() + 1, right: n.right, along_y: !n.along_y } }
+
+/// Node `index`, counting from the left, of the tree's level `depth`.
+@overflow(wrap)
+fn find_node(count: u32, depth: u32, index: u64) -> Node {
+    let node = Node { left: 0, right: count.to_i64() - 1, along_y: false }
+    let bit = depth.to_u64()
+    while bit > 0 {
+        bit -= 1
+        node = if (index >> bit) & 1 == 0 { node.before() } else { node.after() }
+    }
+    node
+}
+
+/// Puts the right item in the middle of one node of level `round`, with nothing larger before it
+/// and nothing smaller after it.
+@inline(never) @overflow(wrap)
+fn split_node(mut shared: Job, index: u64) {
+    let job = shared
+    let node = find_node(job.set.count, job.set.round, index)
+    if node.right - node.left <= job.set.node_size.to_i64() { return }
+    select(mut job.ids, mut job.positions, mut job.doubts, node.middle(), node)
+}
+
+/// Sorts everything below one node of level `round`.
+@inline(never)
+fn sort_subtree(mut shared: Job, index: u64) {
+    let job = shared
+    sort_below(mut job.ids, mut job.positions, mut job.doubts, job.set.node_size.to_i64(), find_node(job.set.count, job.set.round, index))
+}
+
+@overflow(wrap)
+fn sort_below(mut ids: [u32], mut positions: [Position], mut doubts: [u32], node_size: i64, node: Node) {
+    if node.right - node.left <= node_size { return }
+    select(mut ids, mut positions, mut doubts, node.middle(), node)
+    sort_below(mut ids, mut positions, mut doubts, node_size, node.before())
+    sort_below(mut ids, mut positions, mut doubts, node_size, node.after())
+}
+
+@inline(always)
+fn select(mut ids: [u32], mut positions: [Position], mut doubts: [u32], k: i64, node: Node) {
+    if node.along_y {
+        select_along(mut ids, mut positions, mut doubts, k, node.left, node.right, true)
+    } else {
+        select_along(mut ids, mut positions, mut doubts, k, node.left, node.right, false)
+    }
+}
+
+@inline(always)
+fn along(p: Position, y: bool) -> i32 { if y { p.y } else { p.x } }
+
+/// Floyd-Rivest selection as in kdbush.
+@inline(never) @overflow(wrap)
+fn select_along(mut ids: [u32], mut positions: [Position], mut doubts: [u32], k: i64, from: i64, to: i64, y: bool) {
+    let left = from
+    let right = to
+    while right > left {
+        if right - left > 600 {
+            let n = (right - left + 1).to_f64()
+            let m = (k - left + 1).to_f64()
+            let z = n.ln()
+            let s = 0.5 * (2.0 * z / 3.0).exp()
+            let sign: f64 = if m - n / 2.0 < 0.0 { -1.0 } else { 1.0 }
+            let sd = 0.5 * (z * s * (n - s) / n).sqrt() * sign
+            let near = k.to_f64() - m * s / n + sd
+            let far = k.to_f64() + (n - m) * s / n + sd
+            if is_doubtful(near) || is_doubtful(far) { doubts[0] = 1 }
+            select_along(
+                mut ids, mut positions, mut doubts, k,
+                std.num.max(left, near.floor().to_i64()), std.num.min(right, far.floor().to_i64()), y,
+            )
+        }
+        let pivot = along(positions[k.to_u64()], y)
+        swap(mut ids, mut positions, left, k)
+        if along(positions[right.to_u64()], y) > pivot { swap(mut ids, mut positions, left, right) }
+        let i = left
+        let j = right
+        if i < j {
+            swap(mut ids, mut positions, i, j)
+            i += 1
+            j -= 1
+            let ends = skip_blocks(mut ids, mut positions, i, j, pivot, y)
+            i = ends.0
+            j = ends.1
+            while along(positions[i.to_u64()], y) < pivot { i += 1 }
+            while along(positions[j.to_u64()], y) > pivot { j -= 1 }
+        }
+        while i < j {
+            swap(mut ids, mut positions, i, j)
+            i += 1
+            j -= 1
+            while along(positions[i.to_u64()], y) < pivot { i += 1 }
+            while along(positions[j.to_u64()], y) > pivot { j -= 1 }
+        }
+        if along(positions[left.to_u64()], y) == pivot {
+            swap(mut ids, mut positions, left, j)
+        } else {
+            j += 1
+            swap(mut ids, mut positions, j, right)
+        }
+        if j <= k { left = j + 1 }
+        if k <= j { right = j - 1 }
+    }
+}
+
+@inline(always)
+fn is_doubtful(v: f64) -> bool {
+    let past = v - v.floor()
+    past < DOUBT || past > 1.0 - DOUBT
+}
+
+/// Does most of a partition without a branch per item. It lists which items of the next block on
+/// each side have to move, then swaps the lists pairwise: the first misplaced item from the left
+/// with the first from the right, and so on, exactly the pairs that a scan one by one would swap.
+/// Returns where such a scan goes on once the two blocks would overlap.
+@inline(always) @overflow(wrap)
+fn skip_blocks(mut ids: [u32], mut positions: [Position], from: i64, to: i64, pivot: i32, y: bool) -> (i64, i64) {
+    let i = from
+    let j = to
+    let lefts: [u8; 64] = [0; 64]
+    let rights: [u8; 64] = [0; 64]
+    let left_next: u64 = 0
+    let left_end: u64 = 0
+    let right_next: u64 = 0
+    let right_end: u64 = 0
+    while j - i + 1 >= 2 * SCAN {
+        if left_next == left_end {
+            left_next = 0
+            left_end = 0
+            let block = positions[i.to_u64()..(i + SCAN).to_u64()]
+            for n in 0..SCAN.to_u64() {
+                lefts[left_end & 63] = n.to_u8()
+                left_end += if along(block[n], y) >= pivot { 1 } else { 0 }
+            }
+        }
+        if right_next == right_end {
+            right_next = 0
+            right_end = 0
+            let block = positions[(j - SCAN + 1).to_u64()..(j + 1).to_u64()]
+            for n in 0..SCAN.to_u64() {
+                rights[right_end & 63] = n.to_u8()
+                right_end += if along(block[63 - n], y) <= pivot { 1 } else { 0 }
+            }
+        }
+        let pairs = least(left_end - left_next, right_end - right_next)
+        for n in 0..pairs {
+            swap(mut ids, mut positions, i + lefts[(left_next + n) & 63].to_i64(), j - rights[(right_next + n) & 63].to_i64())
+        }
+        left_next += pairs
+        right_next += pairs
+        if left_next == left_end { i += SCAN }
+        if right_next == right_end { j -= SCAN }
+    }
+    if left_next < left_end { i += lefts[left_next & 63].to_i64() }
+    if right_next < right_end { j -= rights[right_next & 63].to_i64() }
+    (i, j)
+}
+
+@inline(always)
+fn swap(mut ids: [u32], mut positions: [Position], a: i64, b: i64) {
+    let i = a.to_u64()
+    let j = b.to_u64()
+    let id = ids[i]
+    ids[i] = ids[j]
+    ids[j] = id
+    let position = positions[i]
+    positions[i] = positions[j]
+    positions[j] = position
+}

@@ -1,0 +1,581 @@
+/// Supercluster's greedy merge at one zoom.
+///
+/// Supercluster visits items in key order, and each one not yet taken takes every free item within
+/// the radius. So an item survives a zoom exactly when no survivor with a lower key is in reach,
+/// and otherwise belongs to the lowest such survivor. That can be worked out in any order. An
+/// item's decider is its neighbour with the lowest key, or the item itself. An item that is its own
+/// decider survives; one whose decider survives is taken by it; and one whose decider was taken
+/// looks for the next lowest.
+namespace supercluster;
+
+const OPEN: u32 = 0
+/// Without a neighbour at this zoom, so not in the work list.
+const IDLE: u32 = 1
+const TAKEN: u32 = 2
+const SURVIVOR: u32 = 3
+/// `CLUSTER + n` is a survivor that took others and adds them up in `sums[n]`.
+const CLUSTER: u32 = 4
+
+/// Relative slack that covers every rounding step of a squared distance in `f32`.
+const SLACK: f64 = 0.000001
+
+/// Passes over a block's undecided items before other blocks get to go on.
+const SWEEPS: u64 = 8
+
+/// Candidates per item, on average, before a grid counts as crowded.
+const CROWD: u64 = 64
+
+const LANES: simd<u32, 4> = std.simd.u32x4.from_array([0, 1, 2, 3])
+
+@repr(C) @derive(Copy)
+pub struct Sum { x: f64, y: f64, slot: u32, count: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Merge { from: u32, into: u32 }
+
+/// A cluster as it was made: where it lies, the key it lives on under, and its points.
+@repr(C) @derive(Copy)
+pub struct Cluster { x: i32, y: i32, key: u32, count: u32 }
+
+/// The sorted items as a search sees them. All columns have the same length, which spares the
+/// inner loops most of their bounds checks.
+struct Items { grid: Grid, reach: i64, limit: f64, xs: [i32], ys: [i32], keys: [u32], state: [u32], starts: [u32] }
+
+@inline(always) @overflow(wrap)
+fn Job.items(job: Job) -> Items {
+    let length = job.set.count.to_u64() + PADDING
+    Items {
+        grid: job.set.grid,
+        reach: job.set.reach,
+        limit: job.set.limit,
+        xs: job.xs[..length],
+        ys: job.ys[..length],
+        keys: job.keys[..length],
+        state: job.state[..length],
+        starts: job.starts,
+    }
+}
+
+/// A copy for a call that is not inlined, so that the caller's own stays in registers.
+@inline(always)
+fn Items.apart(items: Items) -> Items { items.clone() }
+
+/// The cells a search covers.
+@derive(Copy)
+struct Window { from: u32, to: u32, row: u32, last: u32 }
+
+@inline(always) @overflow(wrap)
+fn Items.window(items: Items, x: i32, y: i32) -> Window {
+    Window {
+        from: items.grid.column(x.to_i64() - items.reach),
+        to: items.grid.column(x.to_i64() + items.reach),
+        row: items.grid.row(y.to_i64() - items.reach),
+        last: items.grid.row(y.to_i64() + items.reach),
+    }
+}
+
+/// Four conversions that the compiler joins into one. `std`'s own version is only inlined if the
+/// compiler feels like it, and as a call it made every search 1.7 times slower.
+@inline(always)
+fn to_floats(v: simd<i32, 4>) -> simd<f32, 4> {
+    let lanes = v.to_array()
+    std.simd.f32x4.from_array([lanes[0].to_f32(), lanes[1].to_f32(), lanes[2].to_f32(), lanes[3].to_f32()])
+}
+
+@inline(always) @overflow(wrap)
+fn Items.distances(items: Items, i: u64, x: simd<i32, 4>, y: simd<i32, 4>) -> simd<f32, 4> {
+    let dx = to_floats(std.simd.i32x4.load_slice(items.xs, i) - x)
+    let dy = to_floats(std.simd.i32x4.load_slice(items.ys, i) - y)
+    dx * dx + dy * dy
+}
+
+/// Compares in `f64`, as kdbush does, so items right at the edge of the radius land the same way.
+@inline(always)
+fn Items.is_within(items: Items, i: u64, x: i32, y: i32) -> bool {
+    let dx = items.xs[i].to_f64() - x.to_f64()
+    let dy = items.ys[i].to_f64() - y.to_f64()
+    dx * dx + dy * dy <= items.limit
+}
+
+/// Marks every item idle and groups those with a neighbour within the radius of zoom `low` by the
+/// first zoom, counting down from `high`, at which it is in reach. Waking an item too early is
+/// harmless, so rounding only ever goes that way.
+@inline(never) @overflow(wrap)
+fn wake(mut shared: Job, block: u64) {
+    let job = shared
+    let from = job.set.first(block)
+    // Halving the radius takes two from the exponent of its square, so the first zoom at which a
+    // neighbour is in reach can be read off the difference between two floats' bits.
+    let limit = (job.set.limit * (1.0 + SLACK)).to_f32().to_bits()
+    let deepest = job.set.high - job.set.low
+    let found: u64 = 0
+    for i in from..job.set.end(block) {
+        let nearest = job.items().nearest_distance(i).to_bits()
+        let closer = (limit - nearest) >> 24
+        let depth = if closer < deepest { closer } else { deepest }
+        job.waiting[from + found] = (depth << 27) | (i - from).to_u32()
+        found += if nearest <= limit { 1 } else { 0 }
+    }
+    for i in from..job.set.end(block) { job.state[i] = IDLE }
+    let places: [u64; 32] = [0; 32]
+    for n in from..from + found { places[(job.waiting[n] >> 27).to_u64()] += 1 }
+    let end = from
+    let depth = deepest.to_u64() + 1
+    while depth > 0 {
+        depth -= 1
+        let start = end
+        end += places[depth]
+        places[depth] = start
+        job.groups[block * 33 + job.set.low.to_u64() + depth] = end.to_u32()
+    }
+    for n in from..from + found {
+        let entry = job.waiting[n]
+        let depth = (entry >> 27).to_u64()
+        job.queue[places[depth]] = from.to_u32() + (entry & 0x7ffffff)
+        places[depth] += 1
+    }
+}
+
+/// The squared distance to the nearest other item within reach, or 0 if there are too many to
+/// look at.
+@inline(always) @overflow(wrap)
+fn Items.nearest_distance(items: Items, slot: u64) -> f32 {
+    let x = items.xs[slot]
+    let y = items.ys[slot]
+    let px = std.simd.i32x4.splat(x)
+    let py = std.simd.i32x4.splat(y)
+    let own = std.simd.u32x4.splat(items.keys[slot])
+    let far = std.simd.f32x4.splat(1.0e30)
+    let nearest = far
+    let w = items.window(x, y)
+    let row = w.row
+    while row <= w.last {
+        let base = items.grid.row_start(row)
+        let a = (base + w.from) & items.grid.mask
+        let b = (base + w.to) & items.grid.mask
+        if a > b { return 0.0 }
+        let i = items.starts[a.to_u64()]
+        let end = items.starts[b.to_u64() + 1]
+        if (end - i).to_u64() > CROWD { return 0.0 }
+        loop {
+            let d = std.simd.f32x4.select(std.simd.u32x4.load_slice(items.keys, i.to_u64()) == own, far, items.distances(i.to_u64(), px, py))
+            nearest = std.simd.f32x4.min(d, nearest)
+            i += 4
+            if i >= end { break }
+        }
+        row += 1
+    }
+    let lanes = nearest.to_array()
+    let a = if lanes[0] < lanes[1] { lanes[0] } else { lanes[1] }
+    let b = if lanes[2] < lanes[3] { lanes[2] } else { lanes[3] }
+    if a < b { a } else { b }
+}
+
+/// What a search may come across besides items that take part in this zoom.
+@derive(Copy)
+enum Bystanders { None, Idle, Taken }
+
+@derive(Copy)
+struct Decision { decider: u32, near_idle: bool, looked: u32 }
+
+/// Finds an item's decider four candidates at a time. Distances too close to the radius for `f32`,
+/// and runs that wrap around the last bucket, are left to `decide_exactly`.
+@inline(always) @overflow(wrap)
+fn Items.decide(items: Items, slot: u64, bystanders: Bystanders) -> Decision {
+    let may_see_idle = bystanders is .Idle
+    let may_see_taken = bystanders is .Taken
+    let x = items.xs[slot]
+    let y = items.ys[slot]
+    let px = std.simd.i32x4.splat(x)
+    let py = std.simd.i32x4.splat(y)
+    let inside = std.simd.f32x4.splat((items.limit * (1.0 - SLACK)).to_f32())
+    let outside = std.simd.f32x4.splat((items.limit * (1.0 + SLACK)).to_f32())
+    let best_key = std.simd.u32x4.splat(items.keys[slot])
+    let best_slot = std.simd.u32x4.splat(slot.to_u32())
+    let unsure = std.simd.boolx4.splat(false)
+    let near_idle = std.simd.boolx4.splat(false)
+    let looked: u32 = 0
+    let w = items.window(x, y)
+    let row = w.row
+    while row <= w.last {
+        let base = items.grid.row_start(row)
+        let a = (base + w.from) & items.grid.mask
+        let b = (base + w.to) & items.grid.mask
+        if a > b { return items.apart().decide_exactly(slot) }
+        let i = items.starts[a.to_u64()]
+        let end = items.starts[b.to_u64() + 1]
+        looked += end - i
+        loop {
+            let at = i.to_u64()
+            let d = items.distances(at, px, py)
+            let k = std.simd.u32x4.load_slice(items.keys, at)
+            let near = d <= outside
+            if may_see_taken { near = near & (std.simd.u32x4.load_slice(items.state, at) != std.simd.u32x4.splat(TAKEN)) }
+            if may_see_idle { near_idle = near_idle | (near & (std.simd.u32x4.load_slice(items.state, at) == std.simd.u32x4.splat(IDLE))) }
+            unsure = unsure | (near & (d > inside))
+            let better = near & (k < best_key)
+            best_key = std.simd.u32x4.select(better, k, best_key)
+            best_slot = std.simd.u32x4.select(better, std.simd.u32x4.splat(i) + LANES, best_slot)
+            i += 4
+            if i >= end { break }
+        }
+        row += 1
+    }
+    if unsure.any() { return items.apart().decide_exactly(slot) }
+    Decision { decider: lowest_slot(best_key, best_slot), near_idle: may_see_idle && near_idle.any(), looked }
+}
+
+/// The slot next to the lowest key.
+@inline(always)
+fn lowest_slot(keys: simd<u32, 4>, slots: simd<u32, 4>) -> u32 {
+    let k = keys.to_array()
+    let s = slots.to_array()
+    let a = least((k[0].to_u64() << 32) | s[0].to_u64(), (k[1].to_u64() << 32) | s[1].to_u64())
+    let b = least((k[2].to_u64() << 32) | s[2].to_u64(), (k[3].to_u64() << 32) | s[3].to_u64())
+    least(a, b).to_u32()
+}
+
+@inline(never) @overflow(wrap)
+fn Items.decide_exactly(items: Items, slot: u64) -> Decision {
+    let x = items.xs[slot]
+    let y = items.ys[slot]
+    let best = slot
+    let near_idle = false
+    let looked: u32 = 0
+    let w = items.window(x, y)
+    for row in w.row..w.last + 1 {
+        for column in w.from..w.to + 1 {
+            let bucket = ((items.grid.row_start(row) + column) & items.grid.mask).to_u64()
+            for i in items.starts[bucket].to_u64()..items.starts[bucket + 1].to_u64() {
+                looked += 1
+                if items.state[i] == TAKEN || !items.is_within(i, x, y) { continue }
+                if items.state[i] == IDLE { near_idle = true }
+                if items.keys[i] < items.keys[best] { best = i }
+            }
+        }
+    }
+    Decision { decider: best.to_u32(), near_idle, looked }
+}
+
+/// Finds the decider of every item, and lists as pending those that are not their own. Gives up,
+/// setting `crowded`, when points are piled up so much that this would take quadratic time.
+@inline(never) @overflow(wrap)
+fn decide_all(mut shared: Job, block: u64) {
+    let job = shared
+    let from = job.set.first(block)
+    let to = job.set.end(block)
+    let budget = (to - from + 1024) * CROWD
+    let pending: u64 = 0
+    for i in from..to {
+        let decision = job.items().decide(i, .None)
+        let own = decision.decider.to_u64() == i
+        job.deciders[i] = decision.decider
+        job.pending[from + pending] = i.to_u32()
+        pending += if own { 0 } else { 1 }
+        if decision.looked.to_u64() > budget {
+            job.tallies[block].crowded = 1
+            return
+        }
+        budget -= decision.looked.to_u64()
+    }
+    for i in from..to { job.state[i] = if job.deciders[i].to_u64() == i { SURVIVOR } else { OPEN } }
+    job.tallies[block].pending = pending.to_u32()
+    settle(mut shared, block)
+}
+
+/// Finds the decider of every listed item. The first round at a zoom starts by listing the items
+/// that have a neighbour from this zoom on. The next one does the items `wake_idle` added.
+@inline(never) @overflow(wrap)
+fn decide_listed(mut shared: Job, block: u64) {
+    let job = shared
+    let set = job.set
+    let from = set.first(block)
+    let tally = job.tallies[block]
+    let work = tally.work.to_u64()
+    let decided = tally.decided.to_u64()
+    let pending = tally.pending.to_u64()
+    if set.round == 0 {
+        let group = block * 33 + set.zoom.to_u64()
+        let first = if set.zoom == set.high { from } else { job.groups[group + 1].to_u64() }
+        for n in first..job.groups[group].to_u64() {
+            let slot = job.queue[n]
+            if job.state[slot.to_u64()] != IDLE { continue }
+            job.state[slot.to_u64()] = OPEN
+            job.work[from + work] = slot
+            work += 1
+        }
+        decided = 0
+        pending = 0
+    }
+    let wakers: u64 = 0
+    let budget = (work - decided + 1024) * CROWD
+    for n in from + decided..from + work {
+        let slot = job.work[n]
+        let decision = job.items().decide(slot.to_u64(), .Idle)
+        let own = decision.decider == slot
+        job.deciders[slot.to_u64()] = decision.decider
+        job.state[slot.to_u64()] = if own { SURVIVOR } else { OPEN }
+        job.pending[from + pending] = slot
+        pending += if own { 0 } else { 1 }
+        job.waiting[from + wakers] = slot
+        wakers += if decision.near_idle { 1 } else { 0 }
+        if decision.looked.to_u64() > budget {
+            tally.crowded = 1
+            break
+        }
+        budget -= decision.looked.to_u64()
+    }
+    tally.work = work.to_u32()
+    tally.decided = work.to_u32()
+    tally.pending = pending.to_u32()
+    tally.wakers = wakers.to_u32()
+    job.tallies[block] = tally
+}
+
+/// Lists the idle items that a moved cluster has come close to. Writes to any block, so it runs
+/// for one block at a time.
+@inline(never) @overflow(wrap)
+fn wake_idle(mut shared: Job, block: u64) {
+    let job = shared
+    let size = job.set.block_size.to_u64()
+    let from = job.set.first(block)
+    for n in from..from + job.tallies[block].wakers.to_u64() {
+        let slot = job.waiting[n].to_u64()
+        let x = job.xs[slot]
+        let y = job.ys[slot]
+        let w = job.items().window(x, y)
+        for row in w.row..w.last + 1 {
+            for column in w.from..w.to + 1 {
+                let bucket = ((job.set.grid.row_start(row) + column) & job.set.grid.mask).to_u64()
+                for i in job.starts[bucket].to_u64()..job.starts[bucket + 1].to_u64() {
+                    if job.state[i] != IDLE || !job.items().is_within(i, x, y) { continue }
+                    job.state[i] = OPEN
+                    let home = i / size
+                    job.work[home * size + job.tallies[home].work.to_u64()] = i.to_u32()
+                    job.tallies[home].work += 1
+                }
+            }
+        }
+    }
+}
+
+/// Settles every pending item whose decider is settled, over and over until that gets no further.
+/// What is left then depends on other blocks and waits for the next round. Another block may be
+/// settling a decider right now; seeing its old state only means waiting once more.
+@inline(never) @overflow(wrap)
+fn settle(mut shared: Job, block: u64) {
+    let job = shared
+    let from = job.set.first(block)
+    let first_round = job.set.round == 0
+    let length = (if first_round { job.tallies[block].pending } else { job.tallies[block].waiting }).to_u64()
+    let taken: u32 = if first_round { 0 } else { job.tallies[block].taken }
+    let from_pending = first_round
+    for sweep in 0..SWEEPS {
+        let waiting: u64 = 0
+        for n in from..from + length {
+            let slot = if from_pending { job.pending[n] } else { job.waiting[n] }
+            let state = job.state[job.deciders[slot.to_u64()].to_u64()]
+            if state == TAKEN {
+                let next = job.items().decide(slot.to_u64(), .Taken).decider
+                job.deciders[slot.to_u64()] = next
+                if next == slot {
+                    job.state[slot.to_u64()] = SURVIVOR
+                    continue
+                }
+                state = job.state[next.to_u64()]
+            }
+            let settled = state == SURVIVOR
+            job.state[slot.to_u64()] = if settled { TAKEN } else { OPEN }
+            taken += if settled { 1 } else { 0 }
+            job.waiting[from + waiting] = slot
+            waiting += if settled { 0 } else { 1 }
+        }
+        let stuck = waiting == length
+        length = waiting
+        from_pending = false
+        if stuck || waiting == 0 { break }
+    }
+    job.tallies[block].taken = taken
+    job.tallies[block].waiting = length.to_u32()
+}
+
+/// Settles what is still waiting by following each chain of deciders to its end and back, so long
+/// chains, as in sorted input, take linear time. Runs once, not per block.
+@inline(never) @overflow(wrap)
+fn settle_chains(mut shared: Job) {
+    let job = shared
+    for block in 0..job.set.blocks() {
+        let from = job.set.first(block)
+        for n in from..from + job.tallies[block].waiting.to_u64() {
+            let slot = job.waiting[n].to_u64()
+            if job.state[slot] != OPEN { continue }
+            let depth: u64 = 0
+            loop {
+                let decider = job.deciders[slot].to_u64()
+                if job.state[decider] == TAKEN {
+                    decider = job.items().decide(slot, .Taken).decider.to_u64()
+                    job.deciders[slot] = decider.to_u32()
+                }
+                if decider == slot {
+                    job.state[slot] = SURVIVOR
+                } else if job.state[decider] == OPEN {
+                    // The old items are not needed any more, so their keys make room for a stack.
+                    job.old_keys[depth] = slot.to_u32()
+                    depth += 1
+                    slot = decider
+                    continue
+                } else {
+                    job.state[slot] = TAKEN
+                    job.tallies[slot / job.set.block_size.to_u64()].taken += 1
+                }
+                if depth == 0 { break }
+                depth -= 1
+                slot = job.old_keys[depth].to_u64()
+            }
+        }
+    }
+}
+
+/// Settles a crowded zoom the way supercluster does: in key order, each free item takes all free
+/// items in reach. Survivors lie more than a radius apart, so only a few of them ever look at the
+/// same item, however many are piled up. Runs once, not per block.
+@inline(never) @overflow(wrap)
+fn take_in_key_order(mut shared: Job) {
+    let job = shared
+    let count = job.set.count
+    let highest: u64 = 0
+    for i in 0..count.to_u64() { highest = std.num.max(highest, job.keys[i].to_u64()) }
+    for key in 0..highest + 1 { job.old_keys[key] = count }
+    for i in 0..count.to_u64() {
+        job.old_keys[job.keys[i].to_u64()] = i.to_u32()
+        job.state[i] = OPEN
+    }
+    for key in 0..highest + 1 {
+        let slot = job.old_keys[key].to_u64()
+        if slot == count.to_u64() || job.state[slot] != OPEN { continue }
+        job.state[slot] = SURVIVOR
+        let x = job.xs[slot]
+        let y = job.ys[slot]
+        let w = job.items().window(x, y)
+        for row in w.row..w.last + 1 {
+            for column in w.from..w.to + 1 {
+                let bucket = ((job.set.grid.row_start(row) + column) & job.set.grid.mask).to_u64()
+                for i in job.starts[bucket].to_u64()..job.starts[bucket + 1].to_u64() {
+                    if job.state[i] != OPEN || !job.items().is_within(i, x, y) { continue }
+                    job.state[i] = TAKEN
+                    job.deciders[i] = slot.to_u32()
+                }
+            }
+        }
+    }
+    for block in 0..job.set.blocks() {
+        let from = job.set.first(block)
+        let pending: u64 = 0
+        for i in from..job.set.end(block) {
+            job.pending[from + pending] = i.to_u32()
+            pending += if job.state[i] == TAKEN { 1 } else { 0 }
+        }
+        job.tallies[block].pending = pending.to_u32()
+        job.tallies[block].taken = pending.to_u32()
+    }
+}
+
+/// Logs the block's taken items and adds them to their clusters. Items whose cluster belongs to
+/// another block are left to `gather_strays`.
+@inline(never) @overflow(wrap)
+fn gather(mut shared: Job, block: u64) {
+    let job = shared
+    let from = job.set.first(block)
+    let to = job.set.end(block)
+    let tally = job.tallies[block]
+    let logged = tally.merges_at.to_u64()
+    let fresh = tally.sums_at
+    let strays: u64 = 0
+    for n in from..from + tally.pending.to_u64() {
+        let slot = job.pending[n].to_u64()
+        if job.state[slot] != TAKEN { continue }
+        let owner = job.deciders[slot].to_u64()
+        job.merges[logged] = Merge { from: job.keys[slot], into: job.keys[owner] }
+        logged += 1
+        if owner >= from && owner < to {
+            fresh += add(mut job, slot, owner, fresh)
+        } else {
+            job.waiting[from + strays] = slot.to_u32()
+            strays += 1
+        }
+    }
+    job.tallies[block].clusters = fresh - tally.sums_at
+    job.tallies[block].strays = strays.to_u32()
+}
+
+/// Adds up the items `gather` left. Clusters that start here go to the tally after the last block's.
+/// Runs for one block at a time.
+@inline(never) @overflow(wrap)
+fn gather_strays(mut shared: Job, block: u64) {
+    let job = shared
+    let from = job.set.first(block)
+    let blocks = job.set.blocks()
+    let fresh = job.tallies[blocks].sums_at + job.tallies[blocks].clusters
+    for n in from..from + job.tallies[block].strays.to_u64() {
+        let slot = job.waiting[n].to_u64()
+        fresh += add(mut job, slot, job.deciders[slot].to_u64(), fresh)
+    }
+    job.tallies[blocks].clusters = fresh - job.tallies[blocks].sums_at
+}
+
+/// Adds an item to its owner's sum. Returns 1 if that started a new sum, at `fresh`.
+@inline(always) @overflow(wrap)
+fn add(mut job: Job, slot: u64, owner: u64, fresh: u32) -> u32 {
+    let state = job.state[owner]
+    let is_new = state == SURVIVOR
+    let index = if is_new { fresh } else { state - CLUSTER }
+    let points = job.weights[job.keys[slot].to_u64()]
+    let owner_points = job.weights[job.keys[owner].to_u64()]
+    let sum = job.sums[index.to_u64()]
+    let x = if is_new { job.xs[owner].to_f64() * owner_points.to_f64() } else { sum.x }
+    let y = if is_new { job.ys[owner].to_f64() * owner_points.to_f64() } else { sum.y }
+    job.sums[index.to_u64()] = Sum {
+        x: x + job.xs[slot].to_f64() * points.to_f64(),
+        y: y + job.ys[slot].to_f64() * points.to_f64(),
+        slot: owner.to_u32(),
+        count: (if is_new { owner_points } else { sum.count }) + points,
+    }
+    job.state[owner] = CLUSTER + index
+    if is_new { 1 } else { 0 }
+}
+
+/// Moves each new cluster to its weighted centre, drops the taken items, and keeps the rest of the
+/// work list for the next zoom.
+@inline(never) @overflow(wrap)
+fn finish(mut shared: Job, block: u64) {
+    let job = shared
+    let tally = job.tallies[block]
+    for n in 0..tally.clusters.to_u64() {
+        let sum = job.sums[tally.sums_at.to_u64() + n]
+        let slot = sum.slot.to_u64()
+        let x = (sum.x / sum.count.to_f64()).to_i32()
+        let y = (sum.y / sum.count.to_f64()).to_i32()
+        let key = job.keys[slot]
+        job.xs[slot] = x
+        job.ys[slot] = y
+        job.weights[key.to_u64()] = sum.count
+        job.clusters[tally.clusters_at.to_u64() + n] = Cluster { x, y, key, count: sum.count }
+    }
+    let from = job.set.first(block)
+    if from >= job.set.count.to_u64() { return }
+    for n in from..from + tally.pending.to_u64() {
+        let slot = job.pending[n].to_u64()
+        if job.state[slot] == TAKEN { job.xs[slot] = GONE }
+    }
+    if job.set.zoom > job.set.low {
+        let kept: u64 = 0
+        for n in from..from + tally.work.to_u64() {
+            let slot = job.work[n]
+            if job.state[slot.to_u64()] == TAKEN { continue }
+            job.state[slot.to_u64()] = OPEN
+            job.work[from + kept] = slot
+            kept += 1
+        }
+        job.tallies[block].work = kept.to_u32()
+    }
+}

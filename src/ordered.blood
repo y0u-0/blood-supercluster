@@ -1,0 +1,126 @@
+/// Supercluster's own loop, for options under which its results depend on the order in which the
+/// KD-tree finds neighbours. With `minPoints` above 2, neighbours that are too few to make a
+/// cluster are copied in that order.
+namespace supercluster;
+
+/// Compares in `f64`, as kdbush does, so points right at the edge of the radius land the same way.
+@inline(always)
+fn is_near(p: Position, x: f64, y: f64, limit: f64) -> bool {
+    let dx = p.x.to_f64() - x
+    let dy = p.y.to_f64() - y
+    dx * dx + dy * dy <= limit
+}
+
+/// Writes the ids within a radius to `found` in kdbush's order and returns how many there are.
+@inline(never) @overflow(wrap)
+fn within(ids: [u32], positions: [Position], root: Node, node_size: i64, center: Position, radius: f64, mut found: [u32]) -> u64 {
+    // Trees over 2^32 items are at most 32 levels deep.
+    let stack: [Node; 33] = [root; 33]
+    let x = center.x.to_f64()
+    let y = center.y.to_f64()
+    let limit = radius * radius
+    let depth: u64 = 1
+    let count: u64 = 0
+    while depth > 0 {
+        depth -= 1
+        let node = stack[depth]
+        if node.right - node.left <= node_size {
+            let i = node.left
+            while i <= node.right {
+                if is_near(positions[i.to_u64()], x, y, limit) {
+                    found[count] = ids[i.to_u64()]
+                    count += 1
+                }
+                i += 1
+            }
+            continue
+        }
+        let middle = node.middle().to_u64()
+        let p = positions[middle]
+        if is_near(p, x, y, limit) {
+            found[count] = ids[middle]
+            count += 1
+        }
+        let split = along(p, node.along_y).to_f64()
+        let at = if node.along_y { y } else { x }
+        if at - radius <= split {
+            stack[depth] = node.before()
+            depth += 1
+        }
+        if at + radius >= split {
+            stack[depth] = node.after()
+            depth += 1
+        }
+    }
+    count
+}
+
+/// Merges `rows` at one zoom into `next_rows` and leaves the number of rows written in `doubts[1]`.
+@inline(never) @overflow(wrap)
+fn merge_in_order(mut shared: Job) {
+    let job = shared
+    let zoom = job.set.zoom.to_i32()
+    let node_size = job.set.node_size.to_i64()
+    let root = find_node(job.set.count, 0, 0)
+    let cursor: u64 = 0
+    for i in 0..job.set.count.to_u64() {
+        let at = i * ROW
+        if job.rows[at + ROW_ZOOM] <= zoom { continue }
+        job.rows[at + ROW_ZOOM] = zoom
+        let center = Position { x: job.rows[at], y: job.rows[at + 1] }
+        let neighbours = within(job.ids, job.positions, root, node_size, center, job.set.radius, mut job.waiting)
+
+        let own = job.rows[at + ROW_COUNT]
+        let total = own
+        for n in 0..neighbours {
+            let k = job.waiting[n].to_u64() * ROW
+            if job.rows[k + ROW_ZOOM] > zoom { total += job.rows[k + ROW_COUNT] }
+        }
+
+        if total > own && total.to_f64() >= job.set.min_points {
+            let id = cluster_id(job.set, i.to_u32()).to_i32()
+            let x = center.x.to_f64() * own.to_f64()
+            let y = center.y.to_f64() * own.to_f64()
+            for n in 0..neighbours {
+                let k = job.waiting[n].to_u64() * ROW
+                if job.rows[k + ROW_ZOOM] <= zoom { continue }
+                job.rows[k + ROW_ZOOM] = zoom
+                let weight = job.rows[k + ROW_COUNT].to_f64()
+                x += job.rows[k].to_f64() * weight
+                y += job.rows[k + 1].to_f64() * weight
+                job.rows[k + ROW_PARENT] = id
+            }
+            job.rows[at + ROW_PARENT] = id
+            job.next_rows[cursor] = (x / total.to_f64()).to_i32()
+            job.next_rows[cursor + 1] = (y / total.to_f64()).to_i32()
+            job.next_rows[cursor + ROW_ZOOM] = job.set.high.to_i32() + 1
+            job.next_rows[cursor + ROW_ID] = id
+            job.next_rows[cursor + ROW_PARENT] = -1
+            job.next_rows[cursor + ROW_COUNT] = total
+            cursor += ROW
+            continue
+        }
+
+        for n in 0..ROW { job.next_rows[cursor + n] = job.rows[at + n] }
+        cursor += ROW
+        if total == own { continue }
+        for m in 0..neighbours {
+            let k = job.waiting[m].to_u64() * ROW
+            if job.rows[k + ROW_ZOOM] <= zoom { continue }
+            job.rows[k + ROW_ZOOM] = zoom
+            for n in 0..ROW { job.next_rows[cursor + n] = job.rows[k + n] }
+            cursor += ROW
+        }
+    }
+    job.doubts[1] = (cursor / ROW).to_u32()
+}
+
+/// Starts a KD-tree over `rows`.
+@inline(never) @overflow(wrap)
+fn start_tree(mut shared: Job) {
+    let job = shared
+    for i in 0..job.set.count.to_u64() {
+        job.ids[i] = i.to_u32()
+        job.positions[i] = Position { x: job.rows[i * ROW], y: job.rows[i * ROW + 1] }
+    }
+}

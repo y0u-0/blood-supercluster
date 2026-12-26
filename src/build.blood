@@ -1,0 +1,360 @@
+/// Works out which items merge at every zoom, from the highest down.
+///
+/// This decides what to do next and leaves the work to the passes in `job.blood`. A `Runner` says
+/// how the blocks of a pass are run: one after another, or on all cores.
+namespace supercluster;
+
+/// One set of item columns.
+@repr(C) @derive(Copy)
+pub struct Columns { xs: Array, ys: Array, keys: Array }
+
+/// How many items a zoom has, and where its clusters and merges end in the logs.
+@repr(C) @derive(Copy)
+pub struct Zoom { items: u32, clusters: u32, merges: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Plan {
+    job: JobRecord
+    /// The input points, and two sets of columns to sort back and forth between.
+    columns: [Columns; 3]
+    /// The cluster radius at each zoom.
+    radii: [f64; 31]
+    /// The corners of the area that the points cover.
+    min_x: i32
+    min_y: i32
+    max_x: i32
+    max_y: i32
+    count: u32
+    /// Buckets there is room for.
+    max_cells: u32
+    min_zoom: u32
+    max_zoom: u32
+    /// Blocks to split large passes into.
+    blocks: u32
+    padding: u32
+}
+
+/// Below this many items, starting threads costs more than they save.
+const MIN_PARALLEL: u32 = 20000
+
+/// Items a sample needs to say something about the whole.
+const SAMPLE: u32 = 8192
+
+/// Zooms share a grid while at most this share of the items has a neighbour.
+const MOSTLY_ALONE: f64 = 0.4
+
+/// Rounds of settling before the remaining chains are followed on one thread.
+const ROUNDS: u32 = 6
+
+service Runner { fn all(job: JobRecord, number: u32, blocks: u32); }
+
+layer Runner.Serial: Runner needs { Kernel } {
+    fn all(job: JobRecord, number: u32, blocks: u32) {
+        for block in 0..blocks { Kernel.run(job, number, block) }
+    }
+}
+
+layer Runner.Threads: Runner needs { Kernel, std.tasks.Tasks } {
+    fn all(job: JobRecord, number: u32, blocks: u32) {
+        if blocks == 1 { return Kernel.run(job, number, 0) }
+        let shared = job
+        std.tasks.parallel_for(blocks.to_u64()) { b => Kernel.run(shared, number, b.to_u32()) }
+    }
+}
+
+/// Fills in `zooms`, one entry per zoom and one for the points themselves.
+@export("sc_build")
+pub fn build(plan: Plan, mut zooms: [Zoom]) {
+    provide { Kernel, Runner.Serial, std.Unsafe } { merge_zooms(plan, mut zooms) }
+}
+
+@target(os = "macos", os = "linux")
+@export("sc_build_parallel")
+pub fn build_parallel(plan: Plan, mut zooms: [Zoom]) {
+    provide { Kernel, std.tasks.PoolTasks, Runner.Threads, std.Unsafe } { merge_zooms(plan, mut zooms) }
+}
+
+/// The state of a build between passes.
+struct Build { plan: Plan, job: JobRecord, live: u32, current: u64, blocks: u32 }
+
+@overflow(wrap)
+fn merge_zooms(plan: Plan, mut zooms: [Zoom]) needs { Kernel, Runner, std.Unsafe } {
+    let b = Build { plan, job: plan.job, live: plan.count, current: 0, blocks: 1 }
+    zooms[plan.max_zoom.to_u64() + 1] = Zoom { items: plan.count, clusters: 0, merges: 0 }
+    let low = first_stop(mut b)
+    let is_sparse = true
+    // One past the zoom to do next, so that zoom 0 has something below it.
+    let zoom = plan.max_zoom + 1
+    while zoom > plan.min_zoom {
+        let before = b.live
+        sort_grid(mut b, zoom - 1, low, is_sparse)
+        zoom = if low == zoom - 1 { merge_one(mut b, mut zooms, low) } else { merge_several(mut b, mut zooms, zoom - 1, low) }
+        // From here on each zoom gets its own grid, also one that `merge_several` gave up on.
+        low = zoom - 1
+        is_sparse = b.live.to_f64() > 0.9 * before.to_f64()
+    }
+}
+
+/// Runs a pass over every block of the current items.
+fn Build.pass(b: Build, number: u32) needs { Runner } { Runner.all(b.job, number, b.blocks) }
+
+@inline(always) @overflow(wrap)
+fn Build.block_size(b: Build, count: u32) -> u32 {
+    let blocks = if count >= MIN_PARALLEL { b.plan.blocks } else { 1 }
+    std.num.max((count + blocks - 1) / blocks, 1)
+}
+
+@inline(always)
+fn Build.tally(b: Build, block: u32) -> Tally needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Tally>(b.job.tallies.address).read_at(block.to_u64())
+}
+
+@inline(always)
+fn Build.save(b: Build, block: u32, tally: Tally) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Tally>(b.job.tallies.address).write_at(block.to_u64(), tally)
+}
+
+fn use_columns(mut b: Build, from: u64, to: u64) {
+    let old = b.plan.columns[from]
+    let new = b.plan.columns[to]
+    b.job.old_xs = old.xs
+    b.job.old_ys = old.ys
+    b.job.old_keys = old.keys
+    b.job.xs = new.xs
+    b.job.ys = new.ys
+    b.job.keys = new.keys
+    b.current = to
+}
+
+/// Lays a grid of `size`-wide cells over everything a search can touch.
+@overflow(wrap)
+fn set_grid(mut b: Build, size: f64, margin: i64, items: u32) {
+    let scale = (4294967296.0 / std.num.max(16.0, size)).to_i64()
+    let columns = cells_along(b.plan.max_x.to_i64() - b.plan.min_x.to_i64() + 2 * margin, scale)
+    let rows = cells_along(b.plan.max_y.to_i64() - b.plan.min_y.to_i64() + 2 * margin, scale)
+    let cells = columns * rows
+    let width = columns
+    let mask = std.u32.MAX
+    if cells > least(b.plan.max_cells.to_u64(), std.num.max(8 * items.to_u64(), 4096)) {
+        let bits = 63 - least(b.plan.max_cells.to_u64(), 4 * items.to_u64()).leading_zeros()
+        cells = 1 << bits
+        width = 1 << ((bits + 1) >> 1)
+        mask = cells.to_u32() - 1
+    }
+    b.job.set.grid = Grid {
+        min_x: b.plan.min_x.to_i64() - margin,
+        min_y: b.plan.min_y.to_i64() - margin,
+        scale,
+        width: width.to_u32(),
+        mask,
+    }
+    b.job.set.cells = cells.to_u32()
+}
+
+@inline(always) @overflow(wrap)
+fn cells_along(length: i64, scale: i64) -> u64 { ((length * scale) >> 32).to_u64() + 2 }
+
+@inline(always)
+fn set_radius(mut b: Build, radius: f64, reach: i64) {
+    b.job.set.limit = radius * radius
+    b.job.set.reach = reach
+}
+
+/// How far down the first grid can go: the lowest zoom at which most points are still alone. A
+/// sample thinned to 1 in k has as many neighbours within a radius as all points have within that
+/// radius over sqrt(k).
+@overflow(wrap)
+fn first_stop(mut b: Build) -> u32 needs { Kernel, std.Unsafe } {
+    let plan = b.plan
+    if plan.count < 4 * SAMPLE { return plan.max_zoom }
+    let step = plan.count / SAMPLE
+    let from_xs = std.ffi.MutPtr.from_raw<i32>(plan.columns[0].xs.address)
+    let from_ys = std.ffi.MutPtr.from_raw<i32>(plan.columns[0].ys.address)
+    let xs = std.ffi.MutPtr.from_raw<i32>(plan.columns[1].xs.address)
+    let ys = std.ffi.MutPtr.from_raw<i32>(plan.columns[1].ys.address)
+    let keys = std.ffi.MutPtr.from_raw<u32>(plan.columns[1].keys.address)
+    for i in 0..SAMPLE.to_u64() {
+        xs.write_at(i, from_xs.read_at(i * step.to_u64()))
+        ys.write_at(i, from_ys.read_at(i * step.to_u64()))
+        keys.write_at(i, i.to_u32())
+    }
+    use_columns(mut b, 1, 2)
+    b.job.set.old_count = SAMPLE
+    b.job.set.old_block_size = SAMPLE
+    b.job.set.count = SAMPLE
+    b.job.set.block_size = SAMPLE
+    b.job.set.low = 0
+    b.job.set.high = 0
+    let low = plan.min_zoom
+    let high = plan.max_zoom
+    while low < high {
+        let middle = (low + high) >> 1
+        let radius = plan.radii[middle.to_u64()] * step.to_f64().sqrt()
+        let with_neighbour: f64 = 1.0
+        if radius <= 268435456.0 {
+            set_grid(mut b, 2.0 * radius, (2.0 * radius).ceil().to_i64(), SAMPLE)
+            set_radius(mut b, radius, radius.ceil().to_i64())
+            Kernel.run(b.job, SORT_ONCE, 0)
+            Kernel.run(b.job, WAKE, 0)
+            let found = std.ffi.MutPtr.from_raw<u32>(b.job.groups.address).read()
+            with_neighbour = found.to_f64() / SAMPLE.to_f64()
+        }
+        if with_neighbour <= MOSTLY_ALONE { high = middle } else { low = middle + 1 }
+    }
+    b.current = 0
+    high
+}
+
+/// Sorts the live items into a grid that serves zooms `high` down to `low`.
+@overflow(wrap)
+fn sort_grid(mut b: Build, high: u32, low: u32, is_sparse: bool) needs { Kernel, Runner, std.Unsafe } {
+    let radius = b.plan.radii[low.to_u64()]
+    let is_first = b.current == 0
+    b.job.set.old_count = if is_first { b.plan.count } else { b.job.set.count }
+    b.job.set.old_block_size = if is_first { b.block_size(b.plan.count) } else { b.job.set.block_size }
+    use_columns(mut b, b.current, if b.current == 1 { 2 } else { 1 })
+    // Clusters stay in the bucket they were made in, up to a radius away, so a grid that serves
+    // several zooms needs cells twice as wide. Wide cells also touch fewer rows, which pays off
+    // where items are sparse.
+    let cells_wide = if low < high || is_sparse { 2.0001 } else { 1.0 }
+    set_grid(mut b, cells_wide * radius, (2.0 * radius).ceil().to_i64() + 128, b.live)
+    if b.plan.blocks > 1 || is_first {
+        let shift: u32 = 0
+        while (b.job.set.cells.to_u64() - 1) >> shift >= PARTITIONS { shift += 1 }
+        b.job.set.partition_shift = shift
+        b.blocks = (b.job.set.old_count + b.job.set.old_block_size - 1) / b.job.set.old_block_size
+        // Nothing is being summed yet, so the records can borrow that space.
+        let sums = b.job.sums
+        b.job.records = Array { address: sums.address, length: sums.length * std.mem.size_of<Sum>() / std.mem.size_of<Placed>() }
+        b.job.sums.length = 0
+        b.pass(COUNT_PARTITIONS)
+        Kernel.run(b.job, PLACE_PARTITIONS, 0)
+        b.pass(SCATTER)
+        Runner.all(b.job, SORT_PARTITION, ((b.job.set.cells.to_u64() - 1) >> shift).to_u32() + 1)
+        b.job.records.length = 0
+        b.job.sums = sums
+    } else {
+        Kernel.run(b.job, SORT_ONCE, 0)
+    }
+    b.job.set.count = b.live
+    b.job.set.block_size = b.block_size(b.live)
+    b.blocks = (b.live + b.job.set.block_size - 1) / b.job.set.block_size
+    b.job.set.low = low
+    b.job.set.high = high
+    for block in 0..b.blocks {
+        let tally = b.tally(block)
+        tally.work = 0
+        tally.crowded = 0
+        b.save(block, tally)
+    }
+}
+
+/// Merges at one zoom where any item may have a neighbour. Returns that zoom, as the one past the
+/// next.
+fn merge_one(mut b: Build, mut zooms: [Zoom], zoom: u32) -> u32 needs { Kernel, Runner, std.Unsafe } {
+    b.job.set.zoom = zoom
+    b.job.set.round = 0
+    let radius = b.plan.radii[zoom.to_u64()]
+    set_radius(mut b, radius, radius.ceil().to_i64())
+    b.pass(DECIDE_ALL)
+    if b.total().crowded > 0 { Kernel.run(b.job, TAKE_IN_KEY_ORDER, 0) } else { settle_rest(mut b) }
+    log_zoom(mut b, mut zooms, zoom)
+    zoom
+}
+
+/// Merges at zooms `high` down to `low`, looking only at items that have a neighbour by then.
+/// Returns one past the next zoom to do, which is one of these if too many points are piled up.
+@overflow(wrap)
+fn merge_several(mut b: Build, mut zooms: [Zoom], high: u32, low: u32) -> u32 needs { Kernel, Runner, std.Unsafe } {
+    let widest = b.plan.radii[low.to_u64()]
+    set_radius(mut b, widest, widest.ceil().to_i64())
+    b.pass(WAKE)
+    let zoom = high + 1
+    // An item may have moved by the radii of all zooms done so far, rounded down each time.
+    let moved: f64 = 0.0
+    while zoom > low {
+        zoom -= 1
+        b.job.set.zoom = zoom
+        let radius = b.plan.radii[zoom.to_u64()]
+        set_radius(mut b, radius, (radius + moved).ceil().to_i64())
+        moved += radius + 2.0
+        b.job.set.round = 0
+        b.pass(DECIDE_LISTED)
+        if b.total().wakers > 0 {
+            for block in 0..b.blocks { Kernel.run(b.job, WAKE_IDLE, block) }
+            b.job.set.round = 1
+            b.pass(DECIDE_LISTED)
+        }
+        if b.total().crowded > 0 { return zoom + 1 }
+        b.job.set.round = 0
+        b.pass(SETTLE)
+        settle_rest(mut b)
+        log_zoom(mut b, mut zooms, zoom)
+    }
+    low
+}
+
+/// Goes on settling until no block waits for another.
+fn settle_rest(mut b: Build) needs { Kernel, Runner, std.Unsafe } {
+    for round in 1..ROUNDS {
+        if b.total().waiting == 0 { return }
+        b.job.set.round = round
+        b.pass(SETTLE)
+    }
+    Kernel.run(b.job, SETTLE_CHAINS, 0)
+}
+
+/// What all blocks have done, added up.
+@overflow(wrap)
+fn Build.total(b: Build) -> Tally needs { std.Unsafe } {
+    let total = b.tally(0)
+    for block in 1..b.blocks {
+        let tally = b.tally(block)
+        total.waiting += tally.waiting
+        total.wakers += tally.wakers
+        total.crowded += tally.crowded
+    }
+    total
+}
+
+/// Turns a settled zoom into log entries and moves its clusters.
+@overflow(wrap)
+fn log_zoom(mut b: Build, mut zooms: [Zoom], zoom: u32) needs { Kernel, Runner, std.Unsafe } {
+    let above = zooms[zoom.to_u64() + 1]
+    let taken: u32 = 0
+    for block in 0..b.blocks {
+        let tally = b.tally(block)
+        tally.merges_at = above.merges + taken
+        tally.sums_at = taken
+        taken += tally.taken
+        b.save(block, tally)
+    }
+    // Clusters that take items from other blocks are added up in one more tally, after the last.
+    let extra = b.tally(b.blocks)
+    extra.clusters = 0
+    extra.pending = 0
+    extra.sums_at = taken
+    b.save(b.blocks, extra)
+    let clusters: u32 = 0
+    if taken > 0 {
+        b.pass(GATHER)
+        for block in 0..b.blocks { if b.tally(block).strays > 0 { Kernel.run(b.job, GATHER_STRAYS, block) } }
+        for block in 0..b.blocks + 1 {
+            let tally = b.tally(block)
+            tally.clusters_at = above.clusters + clusters
+            clusters += tally.clusters
+            b.save(block, tally)
+        }
+    } else {
+        for block in 0..b.blocks {
+            let tally = b.tally(block)
+            tally.clusters = 0
+            b.save(block, tally)
+        }
+    }
+    if taken > 0 || zoom > b.job.set.low {
+        Runner.all(b.job, FINISH, b.blocks + (if b.tally(b.blocks).clusters > 0 { 1 } else { 0 }))
+    }
+    b.live -= taken
+    zooms[zoom.to_u64()] = Zoom { items: b.live, clusters: above.clusters + clusters, merges: above.merges + taken }
+}

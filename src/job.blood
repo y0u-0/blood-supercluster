@@ -1,0 +1,357 @@
+/// One index being built, and the passes over it.
+///
+/// Every pass works on one block: a run of `block_size` items, with its own part of each list and
+/// its own `Tally`. WebAssembly builds with a single block. The native library runs the blocks of
+/// a pass on all cores and waits for them, so passes never overlap. A pass only writes inside its
+/// block, except where it says otherwise.
+namespace supercluster;
+
+@repr(C) @derive(Copy)
+pub struct Settings {
+    grid: Grid
+    /// The squared cluster radius, and how far to look for neighbours.
+    limit: f64
+    reach: i64
+    count: u32
+    block_size: u32
+    old_count: u32
+    old_block_size: u32
+    cells: u32
+    partition_shift: u32
+    /// The zoom being merged, and the range of zooms this grid serves.
+    zoom: u32
+    low: u32
+    high: u32
+    /// Which round of a repeated pass this is, or which level of a KD-tree.
+    round: u32
+    /// Items below which a KD-tree is not split further.
+    node_size: u32
+    /// Cluster ids start here, after the ids of the points.
+    first_cluster_id: u32
+    /// Only for `merge_in_order`.
+    radius: f64
+    min_points: f64
+}
+
+/// Everything a pass can see.
+struct Job {
+    set: Settings
+    /// The items, sorted by bucket. `GONE` marks an x that no longer counts.
+    xs: [i32]
+    ys: [i32]
+    keys: [u32]
+    /// The items before sorting.
+    old_xs: [i32]
+    old_ys: [i32]
+    old_keys: [u32]
+    /// Bucket `b` holds items `starts[b]..starts[b + 1]`.
+    starts: [u32]
+    records: [Placed]
+    histogram: [u32]
+    /// Points per item, by key.
+    weights: [u32]
+    state: [u32]
+    deciders: [u32]
+    /// Lists of slots, one part per block.
+    work: [u32]
+    queue: [u32]
+    groups: [u32]
+    pending: [u32]
+    waiting: [u32]
+    sums: [Sum]
+    clusters: [Cluster]
+    merges: [Merge]
+    tallies: [Tally]
+    lngs: [f64]
+    lats: [f64]
+    /// A zoom as queries read it, and its KD-tree.
+    rows: [i32]
+    ids: [u32]
+    positions: [Position]
+    /// Set to 1 if the tree has to be built by kdbush itself.
+    doubts: [u32]
+    /// Where `merge_in_order` writes the next zoom.
+    next_rows: [i32]
+    /// A GeoJSON file and what was found in it.
+    text: [u8]
+    found: [Found]
+    slow: [u32]
+    readings: [Reading]
+}
+
+/// What one block has done so far. Padded so that no two threads share a cache line.
+@repr(C) @derive(Copy)
+pub struct Tally {
+    work: u32
+    decided: u32
+    pending: u32
+    waiting: u32
+    wakers: u32
+    taken: u32
+    clusters: u32
+    strays: u32
+    merges_at: u32
+    clusters_at: u32
+    sums_at: u32
+    doubtful: u32
+    crowded: u32
+    min_x: i32
+    max_x: i32
+    min_y: i32
+    max_y: i32
+    padding: [u32; 15]
+}
+
+@inline(always)
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// The items of one block of the current or, before sorting, the old items.
+@inline(always)
+fn Settings.first(s: Settings, block: u64) -> u64 { block * s.block_size.to_u64() }
+
+@inline(always)
+fn Settings.end(s: Settings, block: u64) -> u64 { least((block + 1) * s.block_size.to_u64(), s.count.to_u64()) }
+
+@inline(always)
+fn Settings.old_first(s: Settings, block: u64) -> u64 { block * s.old_block_size.to_u64() }
+
+@inline(always)
+fn Settings.old_end(s: Settings, block: u64) -> u64 { least((block + 1) * s.old_block_size.to_u64(), s.old_count.to_u64()) }
+
+@inline(always)
+fn Settings.blocks(s: Settings) -> u64 { (s.count.to_u64() + s.block_size.to_u64() - 1) / s.block_size.to_u64() }
+
+@inline(always)
+fn Settings.old_blocks(s: Settings) -> u64 { (s.old_count.to_u64() + s.old_block_size.to_u64() - 1) / s.old_block_size.to_u64() }
+
+/// The passes that `build.blood` runs. `js/job.js` has numbers for the rest.
+const COUNT_PARTITIONS: u32 = 1
+const PLACE_PARTITIONS: u32 = 2
+const SCATTER: u32 = 3
+const SORT_PARTITION: u32 = 4
+const SORT_ONCE: u32 = 5
+const WAKE: u32 = 6
+const DECIDE_ALL: u32 = 7
+const DECIDE_LISTED: u32 = 8
+const WAKE_IDLE: u32 = 9
+const SETTLE: u32 = 10
+const SETTLE_CHAINS: u32 = 11
+const GATHER: u32 = 12
+const GATHER_STRAYS: u32 = 13
+const FINISH: u32 = 14
+const TAKE_IN_KEY_ORDER: u32 = 15
+
+/// Runs one pass over one block.
+@export("sc_pass")
+pub fn pass(
+    mut xs: [i32],
+    mut ys: [i32],
+    mut keys: [u32],
+    mut old_xs: [i32],
+    mut old_ys: [i32],
+    mut old_keys: [u32],
+    mut starts: [u32],
+    mut records: [Placed],
+    mut histogram: [u32],
+    mut weights: [u32],
+    mut state: [u32],
+    mut deciders: [u32],
+    mut work: [u32],
+    mut queue: [u32],
+    mut groups: [u32],
+    mut pending: [u32],
+    mut waiting: [u32],
+    mut sums: [Sum],
+    mut clusters: [Cluster],
+    mut merges: [Merge],
+    mut tallies: [Tally],
+    mut lngs: [f64],
+    mut lats: [f64],
+    mut rows: [i32],
+    mut ids: [u32],
+    mut positions: [Position],
+    mut doubts: [u32],
+    mut next_rows: [i32],
+    text: [u8],
+    mut found: [Found],
+    mut slow: [u32],
+    mut readings: [Reading],
+    set: Settings, number: u32, block: u32,
+) {
+    let job = Job {
+        set, xs, ys, keys, old_xs, old_ys, old_keys, starts, records, histogram, weights, state,
+        deciders, work, queue, groups, pending, waiting, sums, clusters, merges, tallies, lngs,
+        lats, rows, ids, positions, doubts, next_rows, text, found, slow, readings
+    }
+    let b = block.to_u64()
+    match number {
+        0 => project(mut job, b)
+        COUNT_PARTITIONS => count_partitions(mut job, b)
+        PLACE_PARTITIONS => place_partitions(mut job)
+        SCATTER => scatter(mut job, b)
+        SORT_PARTITION => sort_partition(mut job, b)
+        SORT_ONCE => sort_once(mut job)
+        WAKE => wake(mut job, b)
+        DECIDE_ALL => decide_all(mut job, b)
+        DECIDE_LISTED => decide_listed(mut job, b)
+        WAKE_IDLE => wake_idle(mut job, b)
+        SETTLE => settle(mut job, b)
+        SETTLE_CHAINS => settle_chains(mut job)
+        GATHER => gather(mut job, b)
+        GATHER_STRAYS => gather_strays(mut job, b)
+        FINISH => finish(mut job, b)
+        TAKE_IN_KEY_ORDER => take_in_key_order(mut job)
+        16 => replay_from_points(mut job, b)
+        17 => mark_all(mut job)
+        18 => write_rows(mut job, b)
+        19 => link_parents(mut job, b)
+        20 => replay_clusters(mut job, b)
+        21 => split_node(mut job, b)
+        22 => sort_subtree(mut job, b)
+        23 => start_tree(mut job)
+        24 => merge_in_order(mut job)
+        25 => replay_merges(mut job)
+        26 => count_items(mut job)
+        27 => read_features(mut job, b)
+        28 => project_found(mut job, b)
+        29 => find_features(mut job)
+        30 => check_rest(mut job)
+        _ => {}
+    }
+}
+
+/// An array as JavaScript describes it.
+@repr(C) @derive(Copy)
+pub struct Array { address: u64, length: u64 }
+
+/// The same job in a form that crosses to C and to worker threads. Fields as in `js/job.js`.
+@repr(C) @derive(Copy)
+pub struct JobRecord {
+    set: Settings
+    xs: Array
+    ys: Array
+    keys: Array
+    old_xs: Array
+    old_ys: Array
+    old_keys: Array
+    starts: Array
+    records: Array
+    histogram: Array
+    weights: Array
+    state: Array
+    deciders: Array
+    work: Array
+    queue: Array
+    groups: Array
+    pending: Array
+    waiting: Array
+    sums: Array
+    clusters: Array
+    merges: Array
+    tallies: Array
+    lngs: Array
+    lats: Array
+    rows: Array
+    ids: Array
+    positions: Array
+    doubts: Array
+    next_rows: Array
+    text: Array
+    found: Array
+    slow: Array
+    readings: Array
+}
+
+/// Blood only makes slices out of addresses at a C boundary, so the record goes through one.
+shareable extern service Kernel {
+    fn pass(
+        xs: std.ffi.MutPtr<i32>, xs_length: std.ffi.CSize,
+        ys: std.ffi.MutPtr<i32>, ys_length: std.ffi.CSize,
+        keys: std.ffi.MutPtr<u32>, keys_length: std.ffi.CSize,
+        old_xs: std.ffi.MutPtr<i32>, old_xs_length: std.ffi.CSize,
+        old_ys: std.ffi.MutPtr<i32>, old_ys_length: std.ffi.CSize,
+        old_keys: std.ffi.MutPtr<u32>, old_keys_length: std.ffi.CSize,
+        starts: std.ffi.MutPtr<u32>, starts_length: std.ffi.CSize,
+        records: std.ffi.MutPtr<Placed>, records_length: std.ffi.CSize,
+        histogram: std.ffi.MutPtr<u32>, histogram_length: std.ffi.CSize,
+        weights: std.ffi.MutPtr<u32>, weights_length: std.ffi.CSize,
+        state: std.ffi.MutPtr<u32>, state_length: std.ffi.CSize,
+        deciders: std.ffi.MutPtr<u32>, deciders_length: std.ffi.CSize,
+        work: std.ffi.MutPtr<u32>, work_length: std.ffi.CSize,
+        queue: std.ffi.MutPtr<u32>, queue_length: std.ffi.CSize,
+        groups: std.ffi.MutPtr<u32>, groups_length: std.ffi.CSize,
+        pending: std.ffi.MutPtr<u32>, pending_length: std.ffi.CSize,
+        waiting: std.ffi.MutPtr<u32>, waiting_length: std.ffi.CSize,
+        sums: std.ffi.MutPtr<Sum>, sums_length: std.ffi.CSize,
+        clusters: std.ffi.MutPtr<Cluster>, clusters_length: std.ffi.CSize,
+        merges: std.ffi.MutPtr<Merge>, merges_length: std.ffi.CSize,
+        tallies: std.ffi.MutPtr<Tally>, tallies_length: std.ffi.CSize,
+        lngs: std.ffi.MutPtr<f64>, lngs_length: std.ffi.CSize,
+        lats: std.ffi.MutPtr<f64>, lats_length: std.ffi.CSize,
+        rows: std.ffi.MutPtr<i32>, rows_length: std.ffi.CSize,
+        ids: std.ffi.MutPtr<u32>, ids_length: std.ffi.CSize,
+        positions: std.ffi.MutPtr<Position>, positions_length: std.ffi.CSize,
+        doubts: std.ffi.MutPtr<u32>, doubts_length: std.ffi.CSize,
+        next_rows: std.ffi.MutPtr<i32>, next_rows_length: std.ffi.CSize,
+        text: std.ffi.MutPtr<u8>, text_length: std.ffi.CSize,
+        found: std.ffi.MutPtr<Found>, found_length: std.ffi.CSize,
+        slow: std.ffi.MutPtr<u32>, slow_length: std.ffi.CSize,
+        readings: std.ffi.MutPtr<Reading>, readings_length: std.ffi.CSize,
+        set: Settings, number: u32, block: u32,
+    ) = "sc_pass";
+    fn run(job: JobRecord, number: u32, block: u32) = "sc_run";
+}
+
+@export("sc_run")
+pub fn run(job: JobRecord, number: u32, block: u32) {
+    provide { Kernel, std.Unsafe } {
+        Kernel.pass(
+            std.ffi.MutPtr.from_raw(job.xs.address), std.ffi.CSize.from_u64(job.xs.length),
+            std.ffi.MutPtr.from_raw(job.ys.address), std.ffi.CSize.from_u64(job.ys.length),
+            std.ffi.MutPtr.from_raw(job.keys.address), std.ffi.CSize.from_u64(job.keys.length),
+            std.ffi.MutPtr.from_raw(job.old_xs.address), std.ffi.CSize.from_u64(job.old_xs.length),
+            std.ffi.MutPtr.from_raw(job.old_ys.address), std.ffi.CSize.from_u64(job.old_ys.length),
+            std.ffi.MutPtr.from_raw(job.old_keys.address), std.ffi.CSize.from_u64(job.old_keys.length),
+            std.ffi.MutPtr.from_raw(job.starts.address), std.ffi.CSize.from_u64(job.starts.length),
+            std.ffi.MutPtr.from_raw(job.records.address), std.ffi.CSize.from_u64(job.records.length),
+            std.ffi.MutPtr.from_raw(job.histogram.address), std.ffi.CSize.from_u64(job.histogram.length),
+            std.ffi.MutPtr.from_raw(job.weights.address), std.ffi.CSize.from_u64(job.weights.length),
+            std.ffi.MutPtr.from_raw(job.state.address), std.ffi.CSize.from_u64(job.state.length),
+            std.ffi.MutPtr.from_raw(job.deciders.address), std.ffi.CSize.from_u64(job.deciders.length),
+            std.ffi.MutPtr.from_raw(job.work.address), std.ffi.CSize.from_u64(job.work.length),
+            std.ffi.MutPtr.from_raw(job.queue.address), std.ffi.CSize.from_u64(job.queue.length),
+            std.ffi.MutPtr.from_raw(job.groups.address), std.ffi.CSize.from_u64(job.groups.length),
+            std.ffi.MutPtr.from_raw(job.pending.address), std.ffi.CSize.from_u64(job.pending.length),
+            std.ffi.MutPtr.from_raw(job.waiting.address), std.ffi.CSize.from_u64(job.waiting.length),
+            std.ffi.MutPtr.from_raw(job.sums.address), std.ffi.CSize.from_u64(job.sums.length),
+            std.ffi.MutPtr.from_raw(job.clusters.address), std.ffi.CSize.from_u64(job.clusters.length),
+            std.ffi.MutPtr.from_raw(job.merges.address), std.ffi.CSize.from_u64(job.merges.length),
+            std.ffi.MutPtr.from_raw(job.tallies.address), std.ffi.CSize.from_u64(job.tallies.length),
+            std.ffi.MutPtr.from_raw(job.lngs.address), std.ffi.CSize.from_u64(job.lngs.length),
+            std.ffi.MutPtr.from_raw(job.lats.address), std.ffi.CSize.from_u64(job.lats.length),
+            std.ffi.MutPtr.from_raw(job.rows.address), std.ffi.CSize.from_u64(job.rows.length),
+            std.ffi.MutPtr.from_raw(job.ids.address), std.ffi.CSize.from_u64(job.ids.length),
+            std.ffi.MutPtr.from_raw(job.positions.address), std.ffi.CSize.from_u64(job.positions.length),
+            std.ffi.MutPtr.from_raw(job.doubts.address), std.ffi.CSize.from_u64(job.doubts.length),
+            std.ffi.MutPtr.from_raw(job.next_rows.address), std.ffi.CSize.from_u64(job.next_rows.length),
+            std.ffi.MutPtr.from_raw(job.text.address), std.ffi.CSize.from_u64(job.text.length),
+            std.ffi.MutPtr.from_raw(job.found.address), std.ffi.CSize.from_u64(job.found.length),
+            std.ffi.MutPtr.from_raw(job.slow.address), std.ffi.CSize.from_u64(job.slow.length),
+            std.ffi.MutPtr.from_raw(job.readings.address), std.ffi.CSize.from_u64(job.readings.length),
+            job.set, number, block,
+        )
+    }
+}
+
+/// Runs one pass over blocks `0..blocks` on all cores.
+@target(os = "macos", os = "linux")
+@export("sc_run_parallel")
+pub fn run_parallel(job: JobRecord, number: u32, blocks: u32) {
+    let shared = job
+    provide { Kernel, std.tasks.PoolTasks } {
+        std.tasks.parallel_for(blocks.to_u64()) { b => Kernel.run(shared, number, b.to_u32()) }
+    }
+}
+
+@export("sc_root")
+pub fn root(run: u32) -> u32 { run }

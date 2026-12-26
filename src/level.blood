@@ -1,0 +1,131 @@
+/// Lays out one zoom the way supercluster's queries read it: a row of six numbers per item in
+/// supercluster's order, plus the ids and positions of its KD-tree before sorting.
+///
+/// Items live on under their key, so this replays the log. It starts from the input points and
+/// applies each zoom's clusters and merges down to the one that is wanted. While it does, the
+/// columns are indexed by key: `xs`, `ys`, `weights`, and `keys` for the id supercluster gives an
+/// item. `state` holds one bit per key that is still there, and `deciders` how many are before each
+/// word of those bits. An item's place in its zoom is the number of items with a lower key, so any
+/// place is a lookup away and no zoom has to be numbered item by item.
+namespace supercluster;
+
+/// Numbers per row, and what they are.
+const ROW: u64 = 6
+const ROW_ZOOM: u64 = 2
+const ROW_ID: u64 = 3
+const ROW_PARENT: u64 = 4
+const ROW_COUNT: u64 = 5
+
+/// Goes back to the input points. `queue` holds their ids if some features had no geometry.
+@inline(never) @overflow(wrap)
+fn replay_from_points(mut shared: Job, block: u64) {
+    let job = shared
+    let has_gaps = job.set.round == 1
+    for key in job.set.old_first(block)..job.set.old_end(block) {
+        job.xs[key] = job.old_xs[key]
+        job.ys[key] = job.old_ys[key]
+        job.weights[key] = 1
+        job.keys[key] = if has_gaps { job.queue[key] } else { key.to_u32() }
+    }
+}
+
+@inline(always)
+fn words(count: u32) -> u64 { (count.to_u64() + 31) >> 5 }
+
+/// Marks all input points as there.
+@inline(never) @overflow(wrap)
+fn mark_all(mut shared: Job) {
+    let job = shared
+    let count = job.set.old_count
+    for w in 0..words(count) { job.state[w] = std.u32.MAX }
+    if count & 31 != 0 { job.state[words(count) - 1] = (1 << (count & 31)) - 1 }
+}
+
+/// Counts the items before each word, for `place_of`.
+@inline(never) @overflow(wrap)
+fn count_items(mut shared: Job) {
+    let job = shared
+    let total: u32 = 0
+    for w in 0..words(job.set.old_count) {
+        job.deciders[w] = total
+        total += job.state[w].popcount()
+    }
+}
+
+/// An item's place among the items that are there.
+@inline(always) @overflow(wrap)
+fn Job.place_of(job: Job, key: u32) -> u32 {
+    let w = (key >> 5).to_u64()
+    job.deciders[w] + (job.state[w] & ((1 << (key & 31)) - 1)).popcount()
+}
+
+/// Writes a zoom's rows. Blocks are runs of words of `state`, not of items.
+@inline(never) @overflow(wrap)
+fn write_rows(mut shared: Job, block: u64) {
+    let job = shared
+    for w in job.set.first(block)..job.set.end(block) {
+        let left = job.state[w]
+        let place = job.deciders[w]
+        while left != 0 {
+            let key = (w << 5) + left.trailing_zeros().to_u64()
+            left = left & (left - 1)
+            let n = place.to_u64()
+            let row = n * ROW
+            job.rows[row] = job.xs[key]
+            job.rows[row + 1] = job.ys[key]
+            job.rows[row + ROW_ZOOM] = job.set.zoom.to_i32()
+            job.rows[row + ROW_ID] = job.keys[key].to_i32()
+            job.rows[row + ROW_PARENT] = -1
+            job.rows[row + ROW_COUNT] = job.weights[key].to_i32()
+            job.ids[n] = place
+            job.positions[n] = Position { x: job.xs[key], y: job.ys[key] }
+            place += 1
+        }
+    }
+}
+
+/// The id of the cluster that the item at `place` became the start of at zoom `zoom`.
+@inline(always) @overflow(wrap)
+fn cluster_id(set: Settings, place: u32) -> u32 { (place << 5) + (set.zoom + 1) + set.first_cluster_id }
+
+/// Tells each row which cluster it goes into at zoom `zoom`. `merges` and `clusters` are that
+/// zoom's part of the logs. Blocks are runs of the logs.
+@inline(never) @overflow(wrap)
+fn link_parents(mut shared: Job, block: u64) {
+    let job = shared
+    let from = job.set.first(block)
+    for n in from..least(from + job.set.block_size.to_u64(), job.merges.len()) {
+        let merge = job.merges[n]
+        let row = job.place_of(merge.from).to_u64() * ROW
+        job.rows[row + ROW_PARENT] = cluster_id(job.set, job.place_of(merge.into)).to_i32()
+    }
+    for n in from..least(from + job.set.block_size.to_u64(), job.clusters.len()) {
+        let place = job.place_of(job.clusters[n].key)
+        job.rows[place.to_u64() * ROW + ROW_PARENT] = cluster_id(job.set, place).to_i32()
+    }
+}
+
+/// Moves each cluster of zoom `zoom` into place. Blocks are runs of the log.
+@inline(never) @overflow(wrap)
+fn replay_clusters(mut shared: Job, block: u64) {
+    let job = shared
+    let from = job.set.first(block)
+    for n in from..least(from + job.set.block_size.to_u64(), job.clusters.len()) {
+        let cluster = job.clusters[n]
+        let key = cluster.key.to_u64()
+        job.xs[key] = cluster.x
+        job.ys[key] = cluster.y
+        job.weights[key] = cluster.count
+        job.keys[key] = cluster_id(job.set, job.place_of(cluster.key))
+    }
+}
+
+/// Removes the items that were taken at zoom `zoom`.
+@inline(never) @overflow(wrap)
+fn replay_merges(mut shared: Job) {
+    let job = shared
+    for merge in job.merges {
+        let w = (merge.from >> 5).to_u64()
+        job.state[w] = job.state[w] & ~(1 << (merge.from & 31))
+    }
+}

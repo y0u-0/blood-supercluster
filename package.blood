@@ -1,0 +1,9 @@
+/// Supercluster's index building, as one WebAssembly module or one threaded native library.
+Package {
+    name: "supercluster"
+    src: "src"
+    entry: "supercluster.root"
+    caps: [.Scheduler]
+    test_caps: []
+    ffi: Ffi { symbols: ["sc_*"] }
+}
